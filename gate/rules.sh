@@ -12,3 +12,4 @@ $PYTHON -I "$TOOLS/scripts/gate/cited_headings.py" --self-test
 $PYTHON -I "$TOOLS/scripts/gate/lints.py" --self-test
 $PYTHON -I "$TOOLS/scripts/gate/clippy_configs.py" --self-test
 $PYTHON -I "$TOOLS/scripts/check_commit_msg.py" --self-test
+$PYTHON -I "$TOOLS/scripts/cargo/budget.py" --self-test
