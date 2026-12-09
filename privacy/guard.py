@@ -543,6 +543,8 @@ def run_self_test() -> int:
         ("path " + "/m" + "nt/disk/file", "personal-path"),
         ("path " + "/var/" + "home/someone/x", "personal-path"),
         ("path " + "/Us" + "ers/someone/x", "personal-path"),
+        ("path " + "/ho" + "me/someone/x", "personal-path"),
+        ("path " + "C:\\us" + "ers\\someone\\x", "personal-path"),
         ("mail " + "someone" + "@" + "mail-provider.gr", "email"),
         ("mail " + "someone" + "@" + "workstation", "email"),
         ("mail " + "someone" + "@" + "feee3b6bb0d4c68370f256a4502498c9227e5c6b" + ".mail-provider.gr", "email"),
@@ -573,6 +575,7 @@ def run_self_test() -> int:
         "the owner's role; an owner's join link; the owner can kick; a server owner; the owner may transfer",
         "LAB" + ".local.md is gitignored; localhost" + ".localdomain resolves here",
         "self.set_voice_channel_id(channel); user_id: ADA,",
+        "the frames label/Home/Hover and note/Home/Selected",
     ]
     files: dict[str, bytes | Path] = {f"docs/case{i}.md": s.encode() for i, (s, _) in enumerate(cases)}
     files |= {path: s.encode() for path, s, _ in rust_cases}

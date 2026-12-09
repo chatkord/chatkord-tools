@@ -50,8 +50,9 @@ regexes = [
 [[rules]]
 id = "personal-path"
 description = "use a placeholder path ($SCRATCH, <dir>, /tmp)"
-# The secret is the name after the prefix: gitleaks' own allowlist passes a secret that looks like a path.
-regex = '''(?i)(?:/mnt/|/home/|/var/home/|/run/media/|/Users/|\b[A-Za-z]:[\\/]+(?:Users|Projects)\b[\\/]*)([\w.-]+)'''
+# The secret is the name after the prefix: gitleaks' own allowlist passes a secret that looks like a path. Case
+# matters but on Windows, whose paths ignore it: a design label such as `label/Home/Hover` is no path.
+regex = '''(?:/mnt/|/home/|/var/home/|/run/media/|/Users/|\b[A-Za-z]:[\\/]+(?i:Users|Projects)\b[\\/]*)([\w.-]+)'''
 secretGroup = 1
 
 [[rules]]
