@@ -2,6 +2,8 @@
 # Every workspace's dependencies (each tracked Cargo.lock's directory) against deny.toml: banned crates, licences and
 # sources, from the locks alone. The advisories need the network and are audit.yml's (weekly and on every lock change).
 set -euo pipefail
+# It compiles nothing, so it holds a sliver of the budget beside any build.
+export CHATKORD_RUN_GB=2
 # shellcheck source=../cargo/guarded.sh
 . "$(dirname "$0")/../cargo/guarded.sh" "$@"
 cd "$(git rev-parse --show-toplevel)"

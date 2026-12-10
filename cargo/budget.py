@@ -6,6 +6,8 @@ job object with a memory limit.
 Usage: budget.py run -- CMD...   (CMD under the budget; CHATKORD_BUDGET_GB sets it, in GB, instead of the rule)
                                  (the tree's scripts/gate/budget.toml `heaviest_gb`, or CHATKORD_HEAVIEST_GB: what its
                                  heaviest crate takes, so the jobs beside it fit)
+                                 (CHATKORD_RUN_GB: the most a light script takes, its whole reservation; set by a
+                                 script that builds no heavy crate, so it never waits for a heavy build's room)
        budget.py jobs            (GATE_BUILD_JOBS and GATE_CHECK_JOBS of a run alone on this machine)
        budget.py --self-test
 """
@@ -273,13 +275,30 @@ def reserve(ledger, pid, start, command, limit, size, sleep=time.sleep):
     return admitted
 
 
-def sizer(limit, cores, heavy):
-    """The `size` of `Ledger.admit` for a run of this tree: its (bytes, share) given the free bytes, or None."""
+def sizer(limit, cores, heavy, cap=None):
+    """The `size` of `Ledger.admit` for a run of this tree: its (bytes, share) given the free bytes, or None; a run
+    with a `cap` (a light script's) sizes on at most that and its heaviest crate is one job's."""
+    if cap is not None:
+        limit, heavy = min(limit, cap), BUILD_JOB_PEAK
+
     def size(free):
-        share = share_of(free, limit, heavy)
+        share = share_of(min(free, limit), limit, heavy)
         return None if share is None else (reservation(share, cores, heavy), share)
 
     return size
+
+
+def run_cap(value, total):
+    """The bytes CHATKORD_RUN_GB caps a light script's run at, or None when unset."""
+    if value is None:
+        return None
+    try:
+        chosen = int(float(value) * GIB)
+    except ValueError:
+        raise ValueError(f"CHATKORD_RUN_GB is not a number: {value!r}") from None
+    if chosen < BUILD_JOB_PEAK or chosen > total:
+        raise ValueError("CHATKORD_RUN_GB must be at least one build job's peak and within the budget")
+    return chosen
 
 
 def total_memory():
@@ -370,6 +389,9 @@ def run(cmd):
         run_direct(cmd)
     try:
         total = budget(total_memory(), os.environ.get("CHATKORD_BUDGET_GB"))
+        cap = run_cap(os.environ.get("CHATKORD_RUN_GB"), total)
+        if cap is not None:
+            heavy = BUILD_JOB_PEAK
     except ValueError as error:
         raise SystemExit(f"FAIL: {error}") from None
     pid = os.getpid()
@@ -384,7 +406,7 @@ def run(cmd):
     unit = f"chatkord-build-{pid}-{start}"
     child = None
     try:
-        need, share = reserve(ledger, pid, start, " ".join(sys.argv[1:]), total, sizer(total, cores, heavy))
+        need, share = reserve(ledger, pid, start, " ".join(sys.argv[1:]), total, sizer(total, cores, heavy, cap))
         os.environ["CHATKORD_BUDGET"] = str(need)
         set_jobs(share, cores, heavy)
         if sys.platform == "win32":
@@ -567,6 +589,19 @@ def self_test():
     second = size(limit - first[0])
     if second is None or first[0] + second[0] > limit or jobs(second[1], 12, BUILD_JOB_PEAK, heavy) < 2:
         wrong.append(f"two runs of {limit} bytes: {first}, then {second}")
+    # A light script's run fits beside a heavy one that took most of the budget, and holds no more than its cap.
+    light = sizer(limit, 12, 9 * GIB, 4 * GIB)(limit - 19 * GIB)
+    if light is None or light[0] > 4 * GIB:
+        wrong.append(f"a 4 GB light run beside 19 GB held: {light}")
+    for value, expected in ((None, None), ("4", 4 * GIB)):
+        if run_cap(value, limit) != expected:
+            wrong.append(f"run_cap({value!r}) = {run_cap(value, limit)}, expected {expected}")
+    for value in ("1", "x", "40"):
+        try:
+            run_cap(value, limit)
+            wrong.append(f"run_cap({value!r}) accepted")
+        except ValueError:
+            pass
     wrong.extend(self_test_ledger())
     return wrong
 
