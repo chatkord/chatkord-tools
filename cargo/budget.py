@@ -81,11 +81,11 @@ def heaviest(override_gb, start=None):
 
 def share_of(free, limit, heavy):
     """The bytes a run admitted beside `limit - free` reserved bytes sizes its jobs on, or None when it must wait:
-    what is free, less room for one more run like it when two fit, so a lone run keeps most of the budget."""
+    what is free, less room for one more run like it, so a second build never waits for a first that took it all."""
     floor = min(heavy + BUILD_JOB_PEAK, limit)
     if free < floor:
         return None
-    return free - floor if free - floor >= floor else free
+    return free - floor if free - floor >= floor else min(free, max(floor, limit - floor))
 
 
 def reservation(share, cores, heavy):
@@ -574,7 +574,8 @@ def self_test():
             wrong.append(f"jobs({limit}, {cores}, {peak}, {heavy}) = {got}, expected {expected}")
     for free, limit, heavy, expected in (
         (24 * GIB, 24 * GIB, 2 * GIB, 20 * GIB),
-        (24 * GIB, 24 * GIB, 13 * GIB, 24 * GIB),
+        (24 * GIB, 24 * GIB, 13 * GIB, 15 * GIB),
+        (int(16.7 * GIB), 23 * GIB, 9 * GIB, 12 * GIB),
         (10 * GIB, 24 * GIB, 2 * GIB, 6 * GIB),
         (6 * GIB, 24 * GIB, 2 * GIB, 6 * GIB),
         (3 * GIB, 24 * GIB, 2 * GIB, None),
