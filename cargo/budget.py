@@ -364,6 +364,16 @@ def set_jobs(limit, cores, heavy):
     os.environ["CHATKORD_BUDGET_JOBS"] = " ".join(chosen)
 
 
+# Cargo commands that start no compiler: they need no reservation, so they never queue behind a build.
+NO_COMPILE = frozenset({"metadata", "tree", "fetch", "fmt", "locate-project", "pkgid", "deny", "search", "version"})
+
+
+def compiles(cmd):
+    """Whether `cmd` may start a compiler: anything but a cargo command in NO_COMPILE."""
+    words = [word for word in cmd[1:] if not word.startswith(("-", "+"))]
+    return not (Path(cmd[0]).stem == "cargo" and words and words[0] in NO_COMPILE)
+
+
 def run_direct(cmd):
     """Runs `cmd` as it is and exits with its code."""
     if sys.platform == "win32":
@@ -376,7 +386,7 @@ def run(cmd):
     if sys.platform == "win32":
         # Windows looks in System32 before PATH, where `bash` is WSL's, not Git Bash's.
         cmd = [shutil.which(cmd[0]) or cmd[0], *cmd[1:]]
-    if os.environ.get("CHATKORD_BUDGET"):
+    if os.environ.get("CHATKORD_BUDGET") or not compiles(cmd):
         run_direct(cmd)
     cores = os.cpu_count() or 1
     try:
@@ -602,6 +612,17 @@ def self_test():
             wrong.append(f"run_cap({value!r}) accepted")
         except ValueError:
             pass
+    for cmd, expected in (
+        (["cargo", "metadata", "--offline"], False),
+        (["/usr/bin/cargo", "+nightly", "fmt"], False),
+        (["cargo", "--locked", "tree"], False),
+        (["cargo", "build", "-p", "ui"], True),
+        (["cargo", "nextest", "run"], True),
+        (["bash", "metadata"], True),
+        (["cargo"], True),
+    ):
+        if compiles(cmd) != expected:
+            wrong.append(f"compiles({cmd}) = {compiles(cmd)}, expected {expected}")
     wrong.extend(self_test_ledger())
     return wrong
 
