@@ -206,19 +206,19 @@ class Ledger:
             pass
         raise LedgerError(f"the build ledger {self.path} holds what no build wrote; delete it while no build runs")
 
-    def admit(self, pid, start, command, limit, size):
-        """Takes this run's place in the queue; when it is first and `size(free bytes)` gives the (bytes, share) it
-        takes, reserves them and returns that pair, else returns the commands it waits for."""
+    def admit(self, pid, start, command, limit, size, light=False):
+        """Takes this run's place in the queue; when it is first, or `light`, and `size(free bytes)` gives the (bytes,
+        share) it takes, reserves them and returns that pair, else returns the commands it waits for."""
         def change(state):
             held, waiting = state["held"], state["waiting"]
             ours = [index for index, entry in enumerate(waiting) if (entry["pid"], entry["start"]) == (pid, start)]
             if not ours:
                 waiting.append({"pid": pid, "start": start, "command": command})
                 ours = [len(waiting) - 1]
-            sized = size(limit - sum(entry["bytes"] for entry in held)) if ours[0] == 0 else None
+            sized = size(limit - sum(entry["bytes"] for entry in held)) if ours[0] == 0 or light else None
             if sized is None:
                 return state, [entry["command"] for entry in held + waiting[: ours[0]]]
-            waiting.pop(0)
+            waiting.pop(ours[0])
             held.append({"pid": pid, "start": start, "command": command, "bytes": sized[0]})
             return state, sized
 
@@ -262,11 +262,11 @@ def unlock(file):
         msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def reserve(ledger, pid, start, command, limit, size, sleep=time.sleep):
+def reserve(ledger, pid, start, command, limit, size, light=False, sleep=time.sleep):
     """Waits until this run is first in the queue and `size` admits it beside the other builds' reservations, takes
     them, and returns its (bytes, share); says once whom it waits for."""
     told = False
-    while isinstance(admitted := ledger.admit(pid, start, command, limit, size), list):
+    while isinstance(admitted := ledger.admit(pid, start, command, limit, size, light), list):
         if not told:
             print(f"budget: waiting for memory held or asked for by: {'; '.join(admitted)}", file=sys.stderr,
                   flush=True)
@@ -416,7 +416,8 @@ def run(cmd):
     unit = f"chatkord-build-{pid}-{start}"
     child = None
     try:
-        need, share = reserve(ledger, pid, start, " ".join(sys.argv[1:]), total, sizer(total, cores, heavy, cap))
+        need, share = reserve(ledger, pid, start, " ".join(sys.argv[1:]), total, sizer(total, cores, heavy, cap),
+                              light=cap is not None)
         os.environ["CHATKORD_BUDGET"] = str(need)
         set_jobs(share, cores, heavy)
         if sys.platform == "win32":
@@ -657,6 +658,10 @@ def self_test_ledger():
         for name, step, expected in steps:
             if step() != expected:
                 wrong.append(f"ledger: {name}")
+        # A light run (a capped script's, short) goes past heavier runs waiting when it fits beside those that hold.
+        if ledger.admit(5, "e", "light", 24 * GIB, lambda free: (2 * GIB, 2 * GIB), light=True) != (2 * GIB, 2 * GIB):
+            wrong.append("ledger: a light run that fits waited behind heavier ones")
+        ledger.release(5, "e")
         living.discard((1, "a"))
         if admit(4, "d", "four") != ["two", "three"]:
             wrong.append("ledger: a later run went before an earlier one")
