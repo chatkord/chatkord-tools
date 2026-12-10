@@ -60,6 +60,10 @@ def whole(tree, records, system=None):
     return False
 
 
+def without_git_env():
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
 def git(*args):
     return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout.strip()
 
@@ -136,7 +140,13 @@ def self_test():
         (Path(scratch) / CANNOT_RUN_FILE).write_text('[systems]\nlinux = ["a"]\n', encoding="utf-8")
         cases["a tree's file says what each system cannot run"] = cannot_run(Path(scratch)) == {"linux": ["a"], "windows": []}
         cases["a tree without one says nothing"] = cannot_run(Path(scratch) / "none") == {"linux": [], "windows": []}
-        fresh, here = Path(scratch) / "fresh", Path.cwd()
+        fresh, here, hooked = Path(scratch) / "fresh", Path.cwd(), Path(scratch) / "hooked"
+        saved = {k: os.environ.pop(k) for k in [k for k in os.environ if k.startswith("GIT_")]}
+        os.environ["GIT_DIR"] = str(Path(scratch) / "hook-git-dir")  # what a hook hands its children
+        subprocess.run(["git", "init", "--quiet", str(hooked)], check=True, env=without_git_env())
+        cases["a scratch repository ignores the git environment a hook sets"] = (
+            (hooked / ".git").is_dir() and not (Path(scratch) / "hook-git-dir").exists())
+        del os.environ["GIT_DIR"]
         subprocess.run(["git", "init", "--quiet", str(fresh)], check=True)
         os.chdir(fresh)
         try:
@@ -145,6 +155,7 @@ def self_test():
             cases["a repository with no commit yet has no base"] = False
         finally:
             os.chdir(here)
+            os.environ.update(saved)
     wrong = [name for name, right in cases.items() if not right]
     for name in wrong:
         print(f"record self-test: wrong answer for {name}")
