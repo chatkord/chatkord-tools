@@ -30,6 +30,13 @@ trivy = "docker.io/aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b51
 version = "2026.10.25"
 sha256 = "5d362ecc578dc7c146679b841dda949d6472cbf86ff5635db7afdca1b6b3fd87"
 
+# The SQLite the server bundles (the libsqlite3-sys its lock names; a server test holds them equal) and the client's
+# test shell is built from: its release, the year sqlite.org filed it under and the SHA3-256 of its autoconf source (`YEAR/sqlite-autoconf-NNNNNNN.tar.gz`).
+[sqlite]
+version = "3.55.0"
+year = 2026
+sha3_256 = "21ba795069fe2197759d1622c281c299e1953c6640c327bc5604e2b0a8367a27"
+
 # A tool, by its name in a mise.toml, and its version there (a table's `version` is read).
 [tools]
 "aqua:bufbuild/buf" = "1.75.0"

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The weekly watcher of pins.toml, the one registry of pins: fails when an image's tag names another digest than the
-one pinned (the tag was rebuilt), when an action has a release later than the one pinned, or when mise has. It reads
+one pinned (the tag was rebuilt), when an action has a release later than the one pinned, when mise has, or when SQLite has (sqlite.org's download page). It reads
 the registry alone, never a consumer's copy (gate/pins.py holds those equal to it). One line per finding, nothing else
 when there is none. Images are asked of Docker Hub anonymously (a pull token, then the manifest's own digest header);
 releases are the repositories' tags, read by `git ls-remote`.
@@ -83,9 +83,16 @@ def newer_mise(mise, tags_of):
     return later("mise", mise["version"], tags_of("jdx/mise"))
 
 
+def newer_sqlite(sqlite, fetch):
+    """A finding when sqlite.org's download page lists a release later than the registry's (each as a `PRODUCT,VERSION,` line)."""
+    _, page = fetch("https://sqlite.org/download.html")
+    return later("sqlite", sqlite["version"], re.findall(r"(?m)^PRODUCT,(3\.\d+\.\d+),", page))
+
+
 def watch(pins, fetch, tags_of):
     """Every finding over the registry `pins`."""
-    return moved_images(pins["images"], fetch) + newer_actions(pins["actions"], tags_of) + newer_mise(pins["mise"], tags_of)
+    return (moved_images(pins["images"], fetch) + newer_actions(pins["actions"], tags_of)
+            + newer_mise(pins["mise"], tags_of) + newer_sqlite(pins["sqlite"], fetch))
 
 
 def self_test():
@@ -97,10 +104,15 @@ def self_test():
                    "debian": f"docker.io/library/debian:trixie-slim{at}{other}"},
         "actions": {"o/act": "c" * 40 + " # v5.6.0", "o/old": "d" * 40 + " # v0.7"},
         "mise": {"version": "2026.10.25"},
+        "sqlite": {"version": "3.55.0"},
     }
     answers = {"rust/1.100.1-trixie": sha, "debian/trixie-slim": other}
 
+    listed = ["3.55.0", "3.54.1"]
+
     def fetch(url, headers=None):
+        if url == "https://sqlite.org/download.html":
+            return {}, "".join(f"PRODUCT,{v},2026/sqlite-autoconf-x.tar.gz,1,{sha}\n" for v in listed)
         if url.startswith("https://auth.docker.io/token"):
             return {}, json.dumps({"token": "t"})
         assert headers["Authorization"] == "Bearer t", "the pull token is sent"
@@ -113,7 +125,11 @@ def self_test():
                "jdx/mise": ["v2026.9.1", "v2026.10.25"]}
     ahead = {"o/act": ["v5", "v5.6.0", "v6", "v6.0.0", "v7.0.0-rc1"], "o/old": ["v0.7"],
              "jdx/mise": ["v2026.10.25", "v2026.11.2"]}
+    listed.append("3.56.0")
+    later_sqlite = watch(pins, fetch, current.get)
+    listed.remove("3.56.0")
     cases = {
+        "a later SQLite is found": (later_sqlite, ["pins.toml: sqlite 3.56.0 is released (pinned 3.55.0)"]),
         "every pin at its newest is no finding": (watch(pins, fetch, current.get), []),
         "a moved tag is found": (moved_images(pins["images"], moved), [
             "pins.toml: image rust (docker.io/library/rust:1.100.1-trixie) names another digest now: re-pin it"]),

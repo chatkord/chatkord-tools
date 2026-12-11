@@ -20,6 +20,10 @@ USES = re.compile(r"(?m)^(\s*(?:-\s*)?uses:\s*)([\w.-]+/[\w.-]+)((?:/[\w./-]+)?)
 IMAGE = re.compile(r"((?:docker\.io|ghcr\.io)/[\w./-]+:[\w.-]+)@sha256:([0-9a-f]{64})")
 MISE_ARG = re.compile(r"(?m)^(ARG MISE_VERSION=)(\S+)$|^(ARG MISE_SHA256=)(\S+)$")
 MIN_VERSION = re.compile(r'(?m)^(min_version\s*=\s*")([^"]+)(")')
+SQLITE_VERSION = re.compile(r"^3\.\d+\.\d+$")
+SQLITE_SOURCE = re.compile(r"sqlite-autoconf-(\d+)")
+SQLITE_ASSIGN = re.compile(r"(?mi)^(\s*(?:export\s+)?sqlite_version\s*[=:]\s*[\"']?)(\d+\.\d+\.\d+)")
+SQLITE_SHA3 = re.compile(r"(?i)\bsqlite\b[^\n]*?\b([0-9a-f]{64})\b")
 TOOL = re.compile(r'(?m)^(\s*)"([\w:./-]+)"(\s*=\s*)(?:"([^"]+)"|\{[^}\n]*?\bversion\s*=\s*"([^"]+)")')
 
 
@@ -34,6 +38,25 @@ class Finding:
 
     def __str__(self):
         return f"{self.path}:{self.line}: {self.what}"
+
+
+def source_number(version):
+    """The number sqlite.org names a release's source by: 3.55.0 is 3550000."""
+    major, minor, patch = (int(part) for part in version.split("."))
+    return f"{major}{minor:02d}{patch:02d}00"
+
+
+def registry_findings(pins):
+    """What is wrong with the registry's own `[sqlite]` table: a version or checksum that is no such thing."""
+    sqlite = pins["sqlite"]
+    found = []
+    if not SQLITE_VERSION.fullmatch(sqlite["version"]):
+        found.append(Finding("pins.toml", 1, "sqlite version is not 3.MINOR.PATCH", 0, 0, None))
+    if not (isinstance(sqlite["year"], int) and 2000 <= sqlite["year"] <= 2999):
+        found.append(Finding("pins.toml", 1, "sqlite year is not a year", 0, 0, None))
+    if not re.fullmatch(r"[0-9a-f]{64}", sqlite["sha3_256"]):
+        found.append(Finding("pins.toml", 1, "sqlite sha3_256 is not 64 lower-case hex digits", 0, 0, None))
+    return found
 
 
 def registry(path=REGISTRY):
@@ -69,6 +92,17 @@ def scan_text(name, text, pins):
             continue
         want = images.get(m[1])
         add(m.start(), m.end(), f"image {m[1]} is " + ("not the digest the registry pins" if want else "not in the registry"), want)
+    sqlite = pins["sqlite"]
+    if SQLITE_VERSION.fullmatch(sqlite["version"]):
+        for m in SQLITE_SOURCE.finditer(text):
+            if m[1] != source_number(sqlite["version"]):
+                add(m.start(1), m.end(1), "sqlite source is not the registry's release", source_number(sqlite["version"]))
+    for m in SQLITE_ASSIGN.finditer(text):
+        if m[2] != sqlite["version"]:
+            add(m.start(2), m.end(2), "sqlite version is not the registry's", sqlite["version"])
+    for m in SQLITE_SHA3.finditer(text):
+        if m[1] != sqlite["sha3_256"]:
+            add(m.start(1), m.end(1), "sqlite checksum is not the registry's", sqlite["sha3_256"])
     if name.endswith(("Containerfile", "Dockerfile")):
         for m in MISE_ARG.finditer(text):
             key, value, which = (("version", m[2], m.start(2)) if m[1] else ("sha256", m[4], m.start(4)))
@@ -96,7 +130,7 @@ def scan_text(name, text, pins):
 
 
 def check(root, pins):
-    found = []
+    found = registry_findings(pins)
     for name in tracked(root):
         try:
             text = (Path(root) / name).read_text(encoding="utf-8")
@@ -123,22 +157,26 @@ def write(root, pins):
 
 
 def self_test():
+    SRC = "sqlite-auto" + "conf-"  # the registry's own check reads this file too
     AT = "@"  # a name before it would read as an address to the privacy guard
     pins = {"actions": {"o/act": "a" * 40 + " # v1.0.0"},
             "images": {"base": "docker.io/library/rust:1-trixie" + AT + "sha256:" + "b" * 64},
             "mise": {"version": "2026.10.25", "sha256": "c" * 64},
-            "tools": {"aqua:x/y": "1.2.3", "cargo:z": "0.1.0"}}
+            "tools": {"aqua:x/y": "1.2.3", "cargo:z": "0.1.0"},
+            "sqlite": {"version": "3.55.0", "year": 2026, "sha3_256": "d" * 64}}
     right = {
         ".github/workflows/a.yml": f"steps:\n  - uses: o/act{AT}{'a' * 40} # v1.0.0\n  - uses: o/act/sub{AT}{'a' * 40} # v1.0.0\n",
         "Containerfile": f"FROM docker.io/library/rust:1-trixie{AT}sha256:{'b' * 64} AS base\nARG MISE_VERSION=2026.10.25\nARG MISE_SHA256={'c' * 64}\n",
         "mise.toml": 'min_version = "2026.10.25"\n[tools]\n"aqua:x/y" = "1.2.3"\n"cargo:z" = { version = "0.1.0", os = ["linux"] }\n',
         "scripts/s.sh": f"IMAGE=docker.io/library/rust:1-trixie{AT}sha256:{'b' * 64}\n",
+        "scripts/q.sh": f"SQLITE_VERSION=3.55.0\nf={SRC}3550000.tar.gz\n# sqlite {'d' * 64}\n",
     }
     wrong_files = {
         ".github/workflows/a.yml": f"steps:\n  - uses: o/act{AT}{'d' * 40} # v0.9\n  - uses: o/other{AT}{'d' * 40} # v1\n",
         "Containerfile": f"FROM docker.io/library/rust:1-trixie{AT}sha256:{'e' * 64} AS base\nARG MISE_VERSION=2026.9.1\nARG MISE_SHA256={'f' * 64}\n",
         "mise.toml": 'min_version = "2026.9.1"\n[tools]\n"aqua:x/y" = "1.2.0"\n"cargo:z" = { version = "0.0.9", os = ["linux"] }\n"cargo:w" = "1"\n',
         "scripts/s.sh": f"IMAGE=docker.io/library/debian:12{AT}sha256:{'e' * 64}\nIMAGE2=docker.io/library/rust:1-trixie{AT}sha256:{'e' * 64}\n",
+        "scripts/q.sh": f"SQLITE_VERSION=3.54.1\nf={SRC}3540100.tar.gz\n# sqlite {'e' * 64}\n",
     }
     cases = {}
 
@@ -165,11 +203,17 @@ def self_test():
         cases["an image the registry lacks is named"] = "docker.io/library/debian:12 is not in the registry" in said
         cases["a mise version, its checksum and its floor are named"] = "mise version is not" in said and "mise sha256 is not" in said and "min_version is not" in said
         cases["a tool on another version, and one the registry lacks, are named"] = "aqua:x/y is 1.2.0" in said and "cargo:z is 0.0.9" in said and "cargo:w is not in the registry" in said
+        cases["a sqlite version, source name and checksum on another release are named"] = (
+            "q.sh:1: sqlite version is not" in said and "q.sh:2: sqlite source is not" in said and "q.sh:3: sqlite checksum is not" in said)
         left = write(root, pins)
         after = check(root, pins)
         cases["write makes the consumers say what the registry says, and leaves what it lacks"] = (
-            {f.what for f in after} == {f.what for f in left} and len(left) == 3 and all("not in the registry" in f.what for f in after))
+            {f.what for f in after} == {f.what for f in left} and len(left) == 3 and (root / "scripts/q.sh").read_text(encoding="utf-8") == right["scripts/q.sh"] and all("not in the registry" in f.what for f in after))
         cases["a rewritten action line keeps its release comment"] = f"o/act{AT}{'a' * 40} # v1.0.0\n" in (root / ".github/workflows/a.yml").read_text(encoding="utf-8")
+    cases["a registry sqlite table that is no version or checksum is named"] = (
+        [f.what for f in registry_findings({"sqlite": {"version": "3.5", "year": "x", "sha3_256": "xyz"}})]
+        == ["sqlite version is not 3.MINOR.PATCH", "sqlite year is not a year", "sqlite sha3_256 is not 64 lower-case hex digits"]
+        and registry_findings(pins) == [])
     wrong = [name for name, ok in cases.items() if not ok]
     for name in wrong:
         print(f"pins self-test: wrong answer for {name}", file=sys.stderr)

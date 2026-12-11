@@ -7,7 +7,7 @@ record of a gate pass, the checks the git hooks run, and the lint table and Rust
 |---|---|
 | `privacy/` | The privacy guard (`run.sh` launches it, `guard.py` holds its rules) and the shapes in `.gitleaks.toml` |
 | `cargo/` | The build budget: `budget.py`, `run.sh` and `guarded.sh` run a command under it, `rustc.sh` is cargo's wrapper |
-| `gate/` | The shared tasks (`tasks.toml`) and the stages they run over any tree (the pins, hooks, formatting, links, lints, cargo-deny), the record of a pass (`record.py`, `pushed.sh`), the weekly watch of `pins.toml` (`watch.py`: a moved image digest, a later action or mise) and the checks' self-tests (`rules.sh`) |
+| `gate/` | The shared tasks (`tasks.toml`) and the stages they run over any tree (the pins, hooks, formatting, links, lints, cargo-deny), the record of a pass (`record.py`, `pushed.sh`), the weekly watch of `pins.toml` (`watch.py`: a moved image digest, a later action, mise or SQLite) and the checks' self-tests (`rules.sh`) |
 | `hooks/` | The commit-message hook and the agents' edit hook |
 | `find-python.sh`, `check_commit_msg.py`, `stamp.sh` | The Python floor every script sources, the commit subject's rule, and a recipe's one digest (each file's name and bytes, then its words) every build stamp and builder image is named by |
 | `pins.toml` | Every pin of every repository, once (`gate/pins.py` holds each consumer to it) |
