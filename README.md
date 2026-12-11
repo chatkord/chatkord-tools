@@ -39,9 +39,13 @@ of its own. `gate:pinned` checks every submodule `.gitmodules` names is its pinn
 
 - `mise run gate:fast` before every commit: the hooks, the privacy guard on this tree, links, the lint table, and the
   self-tests of the budget, the record, the lints, the clippy settings, the base-image watch, the cited headings and
-  the commit message rule.
+  the commit message rule, and the tooling as code (`gate/tooling.sh`: shellcheck over the shell scripts, actionlint
+  and zizmor over the workflows, `gate/versions.py` for one mise floor and one version of each tool a tree shares with
+  these tools). It builds nothing.
 - `mise run gate` on demand, and before anything reaches `main`: the fast checks, then a pass on a clean tree
-  recorded (`build/gate/passed/`); the pre-push hook refuses a push to `main` whose tip has none.
+  recorded (`build/gate/passed/`); the pre-push hook refuses a push to `main` whose tip has none. A pass records what
+  it ran short of without leaving it out by choice (the private terms not read, the lab tests that said `SKIPPED`, the
+  tests that passed only on a retry); a push to `main` says each beside the pass.
 
 CI runs `mise run gate` on Linux and Windows for every pull request. `.github/rulesets/` is what GitHub enforces: `main`
 changes only by a merge commit of a pull request both gate jobs passed, and neither `main` nor `develop` is ever
@@ -62,6 +66,12 @@ matched text.
   `## Private terms` of `LAB.local.md`, looked up in the tree's root and else in `../chatkord-dev/`, or the
   `PRIVACY_TERMS` environment variable, which CI sets from a secret. With neither, the run says the terms did not run;
   in CI it fails unless the workflow says the secret cannot be had (a fork's pull request, or a job it is kept from).
+- `inline-allow`: a line that carries gitleaks' own allow marker is refused wherever it is, since it would skip every
+  shape and term. `CHANGELOG.md` is read with every link's target blanked (release-please writes the repository's own
+  URL there), its words in full.
+- `privacy/run.sh --range A..B` reads every commit's message and file names in the range, the deleted and renamed ones
+  too; CI runs it on each pull request, in the job that holds the private terms.
+- A private term that is not a valid pattern stops the run, named by its number and never echoed.
 - The shapes are this repository's alone. A repository that runs the guard adds only allowances, each with its
   one-line reason: for the shapes in its `scripts/privacy/allow.gitleaks.toml` (top-level `[[allowlists]]`,
   `targetRules` naming a shape), joined to `.gitleaks.toml` at run time; for the script's own rules in its

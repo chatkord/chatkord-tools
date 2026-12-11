@@ -11,14 +11,14 @@ if [[ -n "${CI:-}" || -n "${CHATKORD_IN_BUILDER:-}" ]]; then
 fi
 # shellcheck source=../find-python.sh
 . "$TOOLS/find-python.sh"
-[[ -n "${PYTHON:-}" ]] || { echo "FAIL: no Python $PYTHON_FLOOR+"; exit 1; }
+[[ -n "${PYTHON:-}" ]] || { echo "FAIL: no Python $PYTHON_FLOOR+" >&2; exit 1; }
 # A hook is a top-level entry with commands, jobs or scripts; the rest are lefthook's settings.
 mapfile -t hooks < <(lefthook dump --format json | $PYTHON -I -c '
 import json, sys
 for name, value in json.load(sys.stdin).items():
     if isinstance(value, dict) and value.keys() & {"commands", "jobs", "scripts"}:
         print(name)')
-(( ${#hooks[@]} )) || { echo "FAIL: lefthook.yml names no hook"; exit 1; }
+(( ${#hooks[@]} )) || { echo "FAIL: lefthook.yml names no hook" >&2; exit 1; }
 
 missing() {
   lefthook check-install > /dev/null 2>&1 || { echo "lefthook check-install"; return; }
@@ -35,4 +35,4 @@ echo "gate: the git hooks not installed or not executable (${wrong//$'\n'/, }), 
 mise run hooks > /dev/null
 wrong="$(missing)"
 [[ -z "$wrong" ]] ||
-  { echo "FAIL: the git hooks are still not installed and executable after mise run hooks: ${wrong//$'\n'/, }"; exit 1; }
+  { echo "FAIL: the git hooks are still not installed and executable after mise run hooks: ${wrong//$'\n'/, }" >&2; exit 1; }

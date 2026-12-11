@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Sourced, not run: sets PYTHON to the first interpreter that actually runs
 # Python PYTHON_FLOOR or later, or leaves it empty. One copy, shared by the
 # gate, the git hooks and the guard's launcher, so "which Python" is decided
@@ -12,6 +13,7 @@ for candidate in python3 python "py -3"; do
     # shellcheck disable=SC2086  # "py -3" is deliberately two words
     if $candidate -c "import sys; sys.exit(sys.version_info < tuple(map(int, '$PYTHON_FLOOR'.split('.'))))" \
         >/dev/null 2>&1; then
+        # shellcheck disable=SC2034  # read by the script that sourced this one
         PYTHON="$candidate"
         break
     fi

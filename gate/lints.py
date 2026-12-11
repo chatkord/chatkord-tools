@@ -76,7 +76,7 @@ def self_test():
         if len(refusals({"roots": roots, "tables": tables}, table)) != count:
             wrong.append(name)
     for name in wrong:
-        print(f"lints self-test: wrong answer for {name}")
+        print(f"lints self-test: wrong answer for {name}", file=sys.stderr)
     if not wrong:
         print("lints self-test: every shape is answered")
     return 1 if wrong else 0
@@ -92,7 +92,7 @@ def main(args):
         owner = lints_of(tomllib.load(file))
     found = refusals(tracked(), owner)
     for line in found:
-        print(f"FAIL: {line}")
+        print(f"FAIL: {line}", file=sys.stderr)
     return 1 if found else 0
 
 

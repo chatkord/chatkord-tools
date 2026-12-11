@@ -30,6 +30,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
         with:
           install_args: aqua:gitleaks/gitleaks
@@ -41,6 +42,16 @@ jobs:
           PRIVACY_TERMS_UNAVAILABLE: ${{ github.event.pull_request.head.repo.fork && '1' || '' }}
           MISE_AUTO_INSTALL: "false"
         run: bash privacy/run.sh
+      # Every commit message and file name of the pull request stays in the history, whatever the tip holds.
+      - name: The privacy guard over the pull request's commits
+        if: github.event_name == 'pull_request'
+        env:
+          PRIVACY_TERMS: ${{ secrets.PRIVACY_TERMS }}
+          PRIVACY_TERMS_UNAVAILABLE: ${{ github.event.pull_request.head.repo.fork && '1' || '' }}
+          MISE_AUTO_INSTALL: "false"
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: bash privacy/run.sh --range "$BASE..$HEAD"
 
   # The ruleset requires the gate jobs, so none is green without the guard.
   gate:
@@ -56,5 +67,7 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
       - run: mise run gate

@@ -7,5 +7,5 @@ bash "$TOOLS/privacy/run.sh"
 bash "$TOOLS/privacy/run.sh" --self-test
 # shellcheck source=../find-python.sh
 . "$TOOLS/find-python.sh"
-[[ -n "${PYTHON:-}" ]] || { echo "FAIL: no Python $PYTHON_FLOOR+"; exit 1; }
+[[ -n "${PYTHON:-}" ]] || { echo "FAIL: no Python $PYTHON_FLOOR+" >&2; exit 1; }
 $PYTHON -I "$TOOLS/check_commit_msg.py" --self-test

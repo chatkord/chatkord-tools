@@ -38,6 +38,11 @@ run = "bash {{vars.tools}}/gate/links.sh"
 depends = ["gate:pinned"]
 run = "bash {{vars.tools}}/gate/lints.sh"
 
+# Shell scripts, workflows and the versions the tooling names, checked as code.
+["gate:tooling"]
+depends = ["gate:pinned"]
+run = "bash {{vars.tools}}/gate/tooling.sh"
+
 # `[vars] deny_prepare`, when a repository sets it, is its script that makes a lock cargo-deny reads.
 ["gate:deny"]
 depends = ["gate:pinned", "gate:toolchain"]

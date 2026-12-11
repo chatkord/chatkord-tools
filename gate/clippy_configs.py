@@ -71,7 +71,7 @@ def held(path, wanted, why):
     if current == wanted:
         return 0
     path.write_bytes(wanted)
-    print(f"FAIL: {path} {why} (written now)")
+    print(f"FAIL: {path} {why} (written now)", file=sys.stderr)
     return 1
 
 
@@ -95,7 +95,7 @@ def configs(tree, tools, extras):
         base, above = (owner, "chatkord-tools'") if extra_path == root_extra else (root, "a clippy.toml above")
         text, refused = written(base, extra)
         for key in refused:
-            print(f"FAIL: {extra_path}: {key} is set by {above} too")
+            print(f"FAIL: {extra_path}: {key} is set by {above} too", file=sys.stderr)
             failed += 1
         if text is not None:
             failed += held(tree / extra_path.parent / CLIPPY, text.encode(), f"was not what {extra_path} writes")
@@ -139,7 +139,7 @@ def self_test():
     if written(root, {"allow-unwrap-in-tests": False}) != (None, ["allow-unwrap-in-tests"]):
         wrong.append("a setting both state is refused")
     for name in wrong:
-        print(f"clippy_configs self-test: wrong answer for {name}")
+        print(f"clippy_configs self-test: wrong answer for {name}", file=sys.stderr)
     if not wrong:
         print("clippy_configs self-test: every shape is answered")
     return 1 if wrong else 0

@@ -2,13 +2,20 @@
 choice, and the pass it stood on for the workspaces it did not reach. A pass is whole when it left nothing out by
 choice and what it stood on is whole on the same system; what its system cannot run is said, never a gap.
 
-Usage: record.py write TREE SYSTEM BASE [LEFT...]   (BASE is a tree, or - for none)
+A pass also records what it ran short of without leaving it out by choice (`notes`: the private terms not read, the lab
+tests that said SKIPPED, the tests that passed only on a retry), which a push to main says beside it.
+
+Usage: record.py begin                              (a gate run starts: the notes of an earlier run are dropped)
+       record.py note TEXT...                       (a check says what it did not do)
+       record.py nextest FILE                       (notes from a nextest run's output)
+       record.py write TREE SYSTEM BASE [LEFT...]   (BASE is a tree, or - for none)
        record.py base SYSTEM                        (the nearest commit on HEAD's line whose tree passed whole here)
        record.py push                               (git's pre-push lines on stdin; refuses a tip for main that did not)
        record.py --self-test
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -16,6 +23,7 @@ import tomllib
 from pathlib import Path
 
 PASSED = Path("build/gate/passed")
+NOTES = Path("build/gate/notes")
 SYSTEMS = ("linux", "windows")
 CANNOT_RUN_FILE = Path("scripts/gate/cannot-run.toml")
 
@@ -68,10 +76,57 @@ def git(*args):
     return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
-def write(tree, system, base, left):
+def begin(notes=NOTES):
+    notes.unlink(missing_ok=True)
+
+
+def note(text, notes=NOTES):
+    notes.parent.mkdir(parents=True, exist_ok=True)
+    with notes.open("a", encoding="utf-8", newline="\n") as file:
+        file.write(" ".join(text.split()) + "\n")
+
+
+def noted(notes=NOTES):
+    """The notes this run made, each once, in the order made."""
+    try:
+        lines = notes.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+    return list(dict.fromkeys(line for line in lines if line))
+
+
+SKIPPED = re.compile(r"^\s*SKIPPED: ", re.MULTILINE)
+RETRIED = re.compile(r"^\s*(?:TRY \d+ (?:PASS|FAIL)|FLAKY \d+/\d+)\b", re.MULTILINE)
+
+
+def from_nextest(output):
+    """What a nextest run's output says it did not prove: tests that said SKIPPED, and tests that needed a retry."""
+    found = []
+    if skipped := len(SKIPPED.findall(output)):
+        found.append(f"{skipped} lab test report(s) said SKIPPED: the hardware was absent, so they proved nothing")
+    if retried := len(RETRIED.findall(output)):
+        found.append(f"{retried} test attempt(s) were retries: a test passed only on a later try")
+    return found
+
+
+def write(tree, system, base, left, notes=None):
     PASSED.mkdir(parents=True, exist_ok=True)
-    record = {"system": system, "base": None if base == "-" else base, "left_out": left, "cannot_run": cannot_run()[system]}
+    record = {"system": system, "base": None if base == "-" else base, "left_out": left,
+              "cannot_run": cannot_run()[system], "notes": noted() if notes is None else notes}
     (PASSED / tree).write_bytes((json.dumps(record) + "\n").encode())
+    begin()
+
+
+def chain_notes(tree, records):
+    """The notes of `tree`'s pass and of every pass it stands on."""
+    found, seen = [], set()
+    while tree not in seen and (record := records(tree)) is not None:
+        seen.add(tree)
+        found += [n for n in record.get("notes", []) if n not in found]
+        if record.get("base") is None:
+            break
+        tree = record["base"]
+    return found
 
 
 def base(system):
@@ -98,6 +153,7 @@ def push(lines, records, tree_of):
             refused.append(f"{ref}: no whole gate pass for its tree (`mise run gate`){left}")
         else:
             said.append(f"{ref}: passed on {record['system']}; not run there: {', '.join(record['cannot_run'])}")
+            said.extend(f"{ref}: the pass records: {text}" for text in chain_notes(tree, records))
     return refused, said
 
 
@@ -135,6 +191,24 @@ def self_test():
     refused, said = push([f"refs/heads/develop {'3' * 40} refs/heads/develop {ZERO}", f"refs/heads/main {'3' * 40} refs/heads/topic {ZERO}",
                           f"(delete) {ZERO} refs/heads/main {'3' * 40}"], records.get, trees)
     cases["a push of develop or another branch, or a deletion, asks for no pass"] = not refused and not said
+    cases["a nextest run's SKIPPED lines and retries are named"] = len(from_nextest(
+        "        SKIPPED: no encoder\n  SKIPPED: no gpu\n     FLAKY 2/3 [ 0.2s] media a::b\n  TRY 2 PASS x\nPASS [ 1s] y\n")) == 2
+    cases["a run with neither says nothing"] = from_nextest("        PASS [ 0.1s] a::b\n  a SKIPPED word mid-line\n") == []
+    noted_records = {
+        "tip": {**full, "base": "under", "notes": ["private terms not read"]},
+        "under": {**full, "notes": ["1 lab test report(s) said SKIPPED"]},
+    }
+    cases["a pass says what it and the pass it stands on did not prove"] = chain_notes("tip", noted_records.get) == [
+        "private terms not read", "1 lab test report(s) said SKIPPED"]
+    refused, said = push([f"refs/heads/main {'4' * 40} refs/heads/main {ZERO}"], noted_records.get, {"4" * 40: "tip"}.get)
+    cases["a push of main says each note of the pass beside it"] = not refused and any("private terms not read" in line for line in said)
+    with tempfile.TemporaryDirectory() as scratch:
+        mine = Path(scratch) / "build" / "gate" / "notes"
+        note("private  terms\nnot read", mine)
+        note("private terms not read", mine)
+        cases["a note is one line and said once"] = noted(mine) == ["private terms not read"]
+        begin(mine)
+        cases["a new run drops the notes of the last"] = noted(mine) == []
     with tempfile.TemporaryDirectory() as scratch:
         (Path(scratch) / CANNOT_RUN_FILE).parent.mkdir(parents=True)
         (Path(scratch) / CANNOT_RUN_FILE).write_text('[systems]\nlinux = ["a"]\n', encoding="utf-8")
@@ -158,7 +232,7 @@ def self_test():
             os.environ.update(saved)
     wrong = [name for name, right in cases.items() if not right]
     for name in wrong:
-        print(f"record self-test: wrong answer for {name}")
+        print(f"record self-test: wrong answer for {name}", file=sys.stderr)
     if not wrong:
         print("record self-test: every shape is answered")
     return 1 if wrong else 0
@@ -169,6 +243,13 @@ def main(args):
     match args:
         case ["--self-test"]:
             return self_test()
+        case ["begin"]:
+            begin()
+        case ["note", *text] if text:
+            note(" ".join(text))
+        case ["nextest", file]:
+            for text in from_nextest(Path(file).read_text(encoding="utf-8", errors="replace")):
+                note(text)
         case ["write", tree, system, base_tree, *left] if system in SYSTEMS:
             write(tree, system, base_tree, left)
         case ["base", system] if system in SYSTEMS:
@@ -178,7 +259,7 @@ def main(args):
             for line in said:
                 print(f"gate: {line}")
             for line in refused:
-                print(f"FAIL: {line}")
+                print(f"FAIL: {line}", file=sys.stderr)
             return 1 if refused else 0
         case _:
             print(__doc__)

@@ -89,7 +89,7 @@ def self_test():
         if len(refusals({"x.rs": text}, docs.get)) != count
     ]
     for name in wrong:
-        print(f"cited_headings self-test: wrong answer for {name}")
+        print(f"cited_headings self-test: wrong answer for {name}", file=sys.stderr)
     if not wrong:
         print("cited_headings self-test: every shape is answered")
     return 1 if wrong else 0
@@ -105,7 +105,7 @@ def main(args):
                                text=True).stdout.strip())
     found = refusals(tracked(root), reader(root))
     for line in found:
-        print(f"FAIL: {line}")
+        print(f"FAIL: {line}", file=sys.stderr)
     return 1 if found else 0
 
 

@@ -6,9 +6,10 @@ cd "$(dirname "$0")/.."
 case "$(uname -s)" in MINGW* | MSYS*) system=windows ;; *) system=linux ;; esac
 # shellcheck source=../find-python.sh
 . find-python.sh
-[[ -n "${PYTHON:-}" ]] || { echo "FAIL: no Python $PYTHON_FLOOR+"; exit 1; }
+[[ -n "${PYTHON:-}" ]] || { echo "FAIL: no Python $PYTHON_FLOOR+" >&2; exit 1; }
 clean_tree() { [[ -z "$(git status --porcelain)" ]] && git rev-parse 'HEAD^{tree}'; }
 tree="$(clean_tree || true)"
+$PYTHON -I gate/record.py begin
 mise run gate:fast
 if [[ -n "$tree" && "$(clean_tree || true)" == "$tree" ]]; then
   $PYTHON -I gate/record.py write "$tree" "$system" -

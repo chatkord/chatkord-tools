@@ -4,5 +4,5 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 for lock in $(git ls-files -- '*Cargo.lock'); do
   dir=$(dirname "$lock")
-  (cd "$dir" && cargo fmt --check) || { echo "FAIL: $dir is not formatted; run cargo fmt there"; exit 1; }
+  (cd "$dir" && cargo fmt --check) || { echo "FAIL: $dir is not formatted; run cargo fmt there" >&2; exit 1; }
 done

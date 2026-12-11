@@ -10,7 +10,7 @@ tree="$(git rev-parse --show-toplevel 2> /dev/null || echo "$tools")"
 . "$tools/find-python.sh"
 [[ -n "$PYTHON" ]] || { echo "privacy guard: Python $PYTHON_FLOOR+ not found on PATH; the guard did not run" >&2; exit 1; }
 command -v mise > /dev/null || { echo "privacy guard: mise not found on PATH; the guard did not run" >&2; exit 1; }
-cd "$tree"
+cd "$tree" || exit 1
 eval "$(mise env --shell bash --quiet)"
 command -v gitleaks > /dev/null || eval "$(cd "$tools" && mise env --shell bash --quiet)"
 exec $PYTHON -I "$tools/privacy/guard.py" "$@"

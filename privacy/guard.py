@@ -14,6 +14,7 @@ Every mode puts what it scans in a scratch tree at its own paths and scans that,
     guard.py                  every file git does not ignore (the gate)
     guard.py --staged         the index (pre-commit)
     guard.py --message FILE   a commit message (commit-msg)
+    guard.py --range A..B     every commit's message and file names in the range (a pull request's, in CI)
     guard.py --hook           an agent's edit (JSON on stdin; exit 2 refuses it)
     guard.py --self-test      every rule still catches its shape, and clean text passes
 """
@@ -83,6 +84,9 @@ LOOPBACK_HOST = re.compile(r"(?i)^localhost\.")
 # A protocol constant a server defines itself, the one exception, says so on its own line.
 ID_LINE_EXEMPT = "privacy: upstream constant"
 
+# gitleaks' own inline allowance: a line carrying it is skipped by every shape and term, so it is refused wherever it is.
+INLINE_ALLOW = "gitleaks" + ":allow"
+
 HINTS = {
     "private-term": "a term listed in LAB.local.md; use its pseudonym",
     "id-prod": "an unknown id is an absent field/None, never 0/-1/''",
@@ -90,6 +94,7 @@ HINTS = {
     "test-skip": "report a skip through the skip helper (tier::skipped), never a bare return",
     "unscannable": "a tracked file the guard cannot read as text hides what it holds; keep tracked files UTF-8 text",
     "private-host": "use example.invalid (or a pseudonym) for a host",
+    "inline-allow": "a line cannot allow itself past the guard; remove the marker, or fix the line",
 }
 SECRET_HINT = "a secret gitleaks recognises: remove it, and rotate it if it was real"
 OWN_RULES = ("id-prod", "id-test", "test-skip", "unscannable", "private-host")
@@ -128,11 +133,17 @@ def term_lines() -> list[str] | None:
     return [raw[2:].strip() for raw in source if raw.startswith("- ") and raw[2:].strip()]
 
 
-# The one file a private term may sit in.
-CHANGELOG_REASON = (
-    "written by release-please: each entry links its commit at the repository's own GitHub URL; "
-    "the subjects were checked by the commit hooks"
-)
+# release-please writes each entry's link to its commit at the repository's own GitHub URL, which a private term (a
+# repository name) may sit in; the file is scanned with every link target blanked, so the words stay read.
+CHANGELOG = "CHANGELOG.md"
+LINK_TARGET = re.compile(r"\]\([^)]*\)|<https?://[^>\s]*>|(?<![\w/])https?://[^\s)>\]]+|^\[[^\]]+\]:\s*\S+", re.MULTILINE)
+
+
+def blank_links(text: str) -> str:
+    """The text with every link's target removed, lines kept."""
+    return LINK_TARGET.sub(lambda m: "]()" if m.group(0).startswith("](") else "", text)
+
+
 RE2_SPECIAL = set(r"\.+*?()|[]{}^$")
 
 
@@ -158,9 +169,6 @@ def gitleaks_config(terms: list[str] | None, shapes: bool = True) -> str:
             '\n[[rules]]\nid = "private-term"\n'
             f"description = {json.dumps(HINTS['private-term'])}\n"
             f"regex = {json.dumps('(?i)' + alternatives)}\n"
-            "[[rules.allowlists]]\n"
-            f"description = {json.dumps(CHANGELOG_REASON)}\n"
-            f"paths = [{json.dumps('^CHANGELOG[.]md$')}]\n"
         )
     return config
 
@@ -267,7 +275,9 @@ def private_hosts(path: str, text: str) -> list[Hit]:
 
 def own_rules(path: str, text: str, regions: list[str] | None = None) -> list[Hit]:
     """The rules a pattern alone cannot apply: they depend on where a line sits in its file."""
-    hosts = private_hosts(path, text)
+    hosts = private_hosts(path, text) + [
+        Hit(path, number, "inline-allow", HINTS["inline-allow"])
+        for number, line in enumerate(text.splitlines(), start=1) if INLINE_ALLOW in line]
     if not path.endswith(".rs"):
         return hosts
     lines = text.splitlines()
@@ -311,7 +321,12 @@ def gitleaks(tree: Path, terms: list[str] | None, shapes: bool = True) -> list[H
         cwd=tree, env=env, capture_output=True, text=True,
     )
     if run.returncode != 0 or not report.is_file():
-        # Its own errors name the config, never a scanned value; the terms are an environment variable it never prints.
+        # With terms its output may quote the config, a term's pattern in it: it is withheld, the bad term named by number.
+        if terms:
+            bad = malformed_terms(terms, tree.parent)
+            raise GuardError(
+                f"gitleaks failed ({run.returncode}); its output is withheld, as it may quote a private term"
+                + (f": private term(s) #{', #'.join(map(str, bad))} are not valid patterns (an `re:` item is RE2)" if bad else ""))
         raise GuardError(f"gitleaks failed ({run.returncode}): {run.stderr.strip()[-400:]}")
     found = json.loads(report.read_text(encoding="utf-8") or "[]")
     report.unlink()
@@ -319,6 +334,21 @@ def gitleaks(tree: Path, terms: list[str] | None, shapes: bool = True) -> list[H
         Hit(Path(f["File"]).as_posix().removeprefix("./"), f["StartLine"], f["RuleID"], f.get("Description") or SECRET_HINT)
         for f in found
     ]
+
+
+def malformed_terms(terms: list[str], parent: Path) -> list[int]:
+    """The numbers (from 1) of the terms gitleaks refuses as a pattern, each tried alone over an empty folder."""
+    exe = shutil.which("gitleaks")
+    bad = []
+    with tempfile.TemporaryDirectory(prefix="terms-", dir=parent) as empty:
+        for number, term in enumerate(terms, start=1):
+            env = {**os.environ, "GITLEAKS_CONFIG_TOML": gitleaks_config([term], shapes=False)}
+            env.pop("GITLEAKS_CONFIG", None)
+            run = subprocess.run([exe, "dir", ".", "--no-banner", "--log-level", "fatal", "--exit-code", "0"],
+                                 cwd=empty, env=env, capture_output=True)
+            if run.returncode != 0:
+                bad.append(number)
+    return bad
 
 
 def scan(files: dict[str, bytes | Path], terms: list[str] | None, regions: dict[str, list[str]] | None = None) -> list[Hit]:
@@ -339,7 +369,10 @@ def scan(files: dict[str, bytes | Path], terms: list[str] | None, regions: dict[
             if text is None:
                 hits.append(Hit(path, 1, "unscannable", HINTS["unscannable"]))
                 continue
-            if isinstance(content, Path):
+            if path == CHANGELOG:
+                text = blank_links(text)
+                target.write_text(text, encoding="utf-8", newline="\n")
+            elif isinstance(content, Path):
                 try:
                     os.link(content, target)
                 except OSError:
@@ -423,7 +456,16 @@ def terms_or_say() -> list[str] | None:
         if os.environ.get("CI") and not os.environ.get("PRIVACY_TERMS_UNAVAILABLE"):
             raise GuardError("no private terms in CI: set the PRIVACY_TERMS secret (README.md, 'Privacy guard')")
         print("guard: private terms NOT RUN -- no LAB.local.md or PRIVACY_TERMS here. This is a report, not a pass.")
+        note_unread()
     return terms
+
+
+def note_unread() -> None:
+    """Says to the gate's record (gate/record.py) that this run did not read the private terms."""
+    notes = ROOT / "build" / "gate" / "notes"
+    notes.parent.mkdir(parents=True, exist_ok=True)
+    with notes.open("a", encoding="utf-8", newline="\n") as file:
+        file.write("the private terms were not read: no LAB.local.md or PRIVACY_TERMS on this machine\n")
 
 
 def report(hits: list[Hit]) -> int:
@@ -461,6 +503,23 @@ def run_message(message_file: str) -> int:
     text = Path(message_file).read_text(encoding="utf-8")
     body = "\n".join("" if line.startswith("#") else line for line in text.splitlines())
     return report(scan({"COMMIT_MSG": body.encode()}, terms))
+
+
+def range_files(span: str, root: Path = ROOT) -> dict[str, bytes | Path]:
+    """Every commit of `span` (`A..B`): its message, and the names of the files it changes, deletions and each side of a
+    rename included, which stay in the history whatever the tip holds."""
+    files: dict[str, bytes | Path] = {}
+    for commit in git("rev-list", span, root=root).decode().split():
+        short = commit[:12]
+        files[f"commits/{short}/message"] = git("log", "-1", "--format=%B", commit, root=root)
+        names = git("diff-tree", "--root", "-r", "--no-renames", "--name-only", "-z", "--no-commit-id", commit, root=root)
+        files[f"commits/{short}/names"] = "\n".join(n for n in names.decode(errors="replace").split("\0") if n).encode()
+    return files
+
+
+def run_range(span: str) -> int:
+    terms = terms_or_say()
+    return report(scan(range_files(span), terms))
 
 
 def run_hook() -> int:
@@ -516,6 +575,56 @@ def fragment_region(rel: str, anchor: str) -> str:
     if start is None or position < 0:
         return PROD
     return TEST if current.count("\n", 0, position) >= start else PROD
+
+
+def self_test_rules() -> list[str]:
+    """The rules about where a term is read, proved with a made-up term, so they are proved on a machine with none."""
+    failures: list[str] = []
+    term = "zq-synthetic-term"
+    found = {(h.path, h.rule) for h in scan({
+        "CHANGELOG.md": f"* a fix ([abc1234](https://example.invalid/{term}/commit/abc))\n[0.1.0]: https://example.invalid/{term}/compare\n".encode(),
+        "docs/changelog-words.md": f"a {term} b".encode(),
+        "docs/marker.md": f"x # {INLINE_ALLOW}".encode(),
+    }, [term])}
+    if ("CHANGELOG.md", "private-term") in found:
+        failures.append("a private term in a CHANGELOG link target is read, though the targets are blanked")
+    if ("docs/changelog-words.md", "private-term") not in found:
+        failures.append("the made-up private term is not caught")
+    if ("docs/marker.md", "inline-allow") not in found:
+        failures.append("a line that allows itself past gitleaks is not refused")
+    words = scan({"CHANGELOG.md": f"* the {term} fix ([abc](https://example.invalid/x))\n".encode()}, [term])
+    if {h.rule for h in words} != {"private-term"}:
+        failures.append("a private term in a CHANGELOG entry's words is not caught")
+    try:
+        scan({"docs/a.md": b"x"}, ["re:(unclosed-zq"])
+        failures.append("a malformed private term did not stop the guard")
+    except GuardError as error:
+        if "unclosed-zq" in str(error) or "#1" not in str(error):
+            failures.append("a malformed private term is echoed, or not named by its number")
+    with tempfile.TemporaryDirectory() as scratch:
+        repo = Path(scratch)
+        git("init", "-q", root=repo)
+        git("config", "user.email", "ada@example.invalid", root=repo)
+        git("config", "user.name", "ada", root=repo)
+
+        def commit(message: str) -> str:
+            git("commit", "-q", "--allow-empty", "-m", message, root=repo)
+            return git("rev-parse", "HEAD", root=repo).decode().strip()[:12]
+
+        base = commit("chore: start")
+        (repo / f"{term}.txt").write_text("x\n", encoding="utf-8")
+        git("add", ".", root=repo)
+        named = commit("feat: add a file")
+        git("rm", "-q", f"{term}.txt", root=repo)
+        removed = commit("fix: take it away")
+        worded = commit(f"fix: about {term}")
+        clean = commit("fix: nothing")
+        hits = {(h.path, h.rule) for h in scan(range_files(f"{base}..HEAD", repo), [term])}
+        want = {(f"commits/{named}/names", "private-term"), (f"commits/{worded}/message", "private-term"),
+                (f"commits/{removed}/names", "private-term")}
+        if hits != want:
+            failures.append(f"a range's messages and file names are not each read: {sorted(hits ^ want)} (clean {clean})")
+    return failures
 
 
 def run_self_test() -> int:
@@ -616,8 +725,9 @@ def run_self_test() -> int:
         git("update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},pinned", root=Path(scratch))
         if staged_files(Path(scratch)) != ["new.md"]:
             failures.append("the staged scan reads a submodule's pin as a file")
+    failures += self_test_rules()
     for failure in failures:
-        print(f"self-test FAILED: {failure}")
+        print(f"self-test FAILED: {failure}", file=sys.stderr)
     if terms is None:
         print("guard self-test: private terms NOT RUN -- no LAB.local.md or PRIVACY_TERMS here.")
     if failures:
@@ -631,6 +741,7 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--staged", action="store_true")
     mode.add_argument("--message", metavar="FILE")
+    mode.add_argument("--range", metavar="A..B")
     mode.add_argument("--hook", action="store_true")
     mode.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
@@ -641,6 +752,8 @@ def main() -> int:
             return run_hook()
         if args.message:
             return run_message(args.message)
+        if args.range:
+            return run_range(args.range)
         return run_tree(staged=args.staged)
     except GuardError as error:
         print(f"FAIL: {error}", file=sys.stderr)

@@ -6,7 +6,7 @@ TOOLS="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$(git rev-parse --show-toplevel)"
 # shellcheck source=../find-python.sh
 . "$TOOLS/find-python.sh"
-[[ -n "${PYTHON:-}" ]] || { echo "FAIL: no Python $PYTHON_FLOOR+"; exit 1; }
+[[ -n "${PYTHON:-}" ]] || { echo "FAIL: no Python $PYTHON_FLOOR+" >&2; exit 1; }
 $PYTHON -I "$TOOLS/gate/lints.py" --self-test > /dev/null
 $PYTHON -I "$TOOLS/gate/lints.py"
 $PYTHON -I "$TOOLS/gate/clippy_configs.py" --self-test > /dev/null

@@ -1,8 +1,8 @@
 # This repository's own gate (README.md#the-gate): `mise run gate` on demand and before main, `mise run gate:fast`
 # before every commit. The stages it shares with every repository are gate/tasks.toml's.
 ["gate:fast"]
-description = "The git hooks, the privacy guard, links, the lint table and the tools' own self-tests"
-depends = ["gate:hooks", "gate:privacy", "gate:links", "gate:lints", "gate:rules"]
+description = "The git hooks, the privacy guard, links, the lint table, the tooling and the tools' own self-tests"
+depends = ["gate:hooks", "gate:privacy", "gate:links", "gate:lints", "gate:rules", "gate:tooling"]
 run = "echo 'GATE: pass (fast)'"
 
 [gate]
@@ -13,3 +13,4 @@ run = "bash gate/self.sh"
 # and the pin check answer their self-tests.
 ["gate:rules"]
 run = "bash gate/rules.sh"
+

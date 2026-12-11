@@ -10,6 +10,11 @@ locked = true
 "aqua:lycheeverse/lychee" = "0.24.2"
 "aqua:gitleaks/gitleaks" = "8.30.1"
 "aqua:evilmartians/lefthook" = "2.2.2"
+"aqua:EmbarkStudios/cargo-deny" = "0.20.2"
+# The tooling itself is checked: its shell scripts and its workflows (gate/tooling.sh).
+"aqua:koalaman/shellcheck" = "0.12.0"
+"aqua:rhysd/actionlint" = "1.7.12"
+"aqua:zizmorcore/zizmor" = "1.33.1"
 
 # This repository's path from the root of a tree that runs its tasks (gate/tasks.toml).
 [vars]
