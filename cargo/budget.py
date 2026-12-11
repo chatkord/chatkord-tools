@@ -574,16 +574,20 @@ def stopped_sentence(limit):
     )
 
 
-def set_jobs(limit, cores, heavy):
-    """Sets the job counts the person did not set from `limit`, and names them in CHATKORD_BUDGET_JOBS."""
+def set_jobs(limit, cores, heavy, threads=None, environ=None):
+    """Sets in `environ` (this process's) the job counts the person did not set from `limit`, and, given `threads`,
+    the THREAD_VARIABLES they did not set; names the job counts in CHATKORD_BUDGET_JOBS."""
+    environ = os.environ if environ is None else environ
     chosen = []
     for name, peak in (("CARGO_BUILD_JOBS", BUILD_JOB_PEAK), ("GATE_BUILD_JOBS", BUILD_JOB_PEAK),
                        ("GATE_CHECK_JOBS", CHECK_JOB_PEAK)):
-        if not os.environ.get(name):
-            os.environ[name] = str(jobs(limit, cores, peak, heavy))
+        if not environ.get(name):
+            environ[name] = str(jobs(limit, cores, peak, heavy))
             chosen.append(name)
+    if threads is not None:
+        environ.update(thread_env(threads, environ))
     # Another machine, such as Podman's on Windows, sizes the jobs it was not given by a person.
-    os.environ["CHATKORD_BUDGET_JOBS"] = " ".join(chosen)
+    environ["CHATKORD_BUDGET_JOBS"] = " ".join(chosen)
 
 
 # Cargo commands that start no compiler: they need no reservation, so they never queue behind a build.
@@ -656,8 +660,7 @@ def run(cmd):
             os.environ.update(jobserver_env(jobserver_path(), os.environ))
         os.environ.update(wrapper_env(crate, unit, raise_bytes, os.environ))
         threads = fair_cores(cores, 1 if free_run else ledger.held_count())
-        set_jobs(share, cores if kept or free_run else threads, heavy)
-        os.environ.update(thread_env(threads, os.environ))
+        set_jobs(share, cores if kept or free_run else threads, heavy, threads)
         if sys.platform == "win32":
             code = run_in_job(cmd, need)
         else:
@@ -1077,6 +1080,17 @@ def self_test_threads():
     ):
         if thread_env(4, environ) != expected:
             wrong.append(f"thread_env(4, {environ}) = {thread_env(4, environ)}, expected {expected}")
+    # What a run sets for its child, whole: jobs of its share, threads of its cores, and the person's own kept.
+    env = {"NEXTEST_TEST_THREADS": "2", "GATE_BUILD_JOBS": "9"}
+    set_jobs(12 * GIB, 12, GIB, 3, env)
+    if (env["NEXTEST_TEST_THREADS"], env["RAYON_NUM_THREADS"], env["GATE_BUILD_JOBS"]) != ("2", "3", "9"):
+        wrong.append(f"set_jobs left the thread variables as {env}")
+    if env["CHATKORD_BUDGET_JOBS"] != "CARGO_BUILD_JOBS GATE_CHECK_JOBS":
+        wrong.append(f"set_jobs named {env['CHATKORD_BUDGET_JOBS']!r} as the jobs it chose")
+    bare = {}
+    set_jobs(12 * GIB, 12, GIB, None, bare)
+    if "NEXTEST_TEST_THREADS" in bare:
+        wrong.append("set_jobs set threads it was not given")
     return wrong
 
 
