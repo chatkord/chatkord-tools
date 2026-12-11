@@ -15,7 +15,7 @@
 "docker/setup-buildx-action" = "f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1"
 "googleapis/release-please-action" = "45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0"
 "imjasonh/setup-crane" = "feee3b6bb0d4c68370f256a4502498c9227e5c6b # v0.7"
-"jdx/mise-action" = "924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0"
+"jdx/mise-action" = "138657d3802327733c2c415677eb495ff96a46ca # v5.6.0"
 "Swatinem/rust-cache" = "d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3"
 
 # An image as it is pulled: its reference and the digest that tag named when pinned.

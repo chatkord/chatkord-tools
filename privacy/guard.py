@@ -430,7 +430,11 @@ def allowed_by(allow: dict[tuple[str, str], int], hit: Hit) -> bool:
 
 
 def git(*args: str, root: Path = ROOT) -> bytes:
-    return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True).stdout
+    env = os.environ
+    if root != ROOT:
+        # A hook runs with the committing repository's index in the environment; another repository must not read it.
+        env = {k: v for k, v in env.items() if k not in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_PREFIX")}
+    return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, env=env).stdout
 
 
 def tree_files(root: Path = ROOT) -> list[str]:
