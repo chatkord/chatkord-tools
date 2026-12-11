@@ -1,8 +1,8 @@
 """Clippy reads only the clippy.toml nearest a crate and has no include, so a tree's rules are stated in
-clippy.extra.toml files and each clippy.toml is written from the protocol repository's (beside this script's repository
-root) and the extras from the tree's root down to it: the protocol's settings, then each extra's, a list the earlier's
+clippy.extra.toml files and each clippy.toml is written from chatkord-tools' (beside this script's repository
+root) and the extras from the tree's root down to it: the shared settings, then each extra's, a list the earlier's
 followed by the later's. A setting two of them state is refused, since one of them would be lost. A root with no extra
-of its own keeps the protocol's clippy.toml as it is; rustfmt.toml and rust-toolchain.toml are always the protocol's. A
+of its own keeps the shared clippy.toml as it is; rustfmt.toml and rust-toolchain.toml are always the shared ones. A
 file that is not what it is written from is written in place, so the difference is in the tree to look at.
 
 Usage: clippy_configs.py | --self-test
@@ -16,11 +16,11 @@ import tempfile
 import tomllib
 from pathlib import Path, PurePosixPath
 
-TOOLS = Path(__file__).resolve().parents[2]
+TOOLS = Path(__file__).resolve().parents[1]
 CLIPPY = "clippy.toml"
 SHARED = ("rustfmt.toml", "rust-toolchain.toml")
 EXTRA = "clippy.extra.toml"
-HEADER = ("# Written by the protocol repository's scripts/gate/clippy_configs.py from its clippy.toml and each\n"
+HEADER = ("# Written by chatkord-tools' gate/clippy_configs.py from its clippy.toml and each\n"
           "# clippy.extra.toml from the root to this directory: edit those, never this.\n")
 
 
@@ -76,11 +76,11 @@ def held(path, wanted, why):
 
 
 def configs(tree, tools, extras):
-    """Each clippy.toml, rustfmt.toml and rust-toolchain.toml `tree` keeps held to what `tools` (the protocol
+    """Each clippy.toml, rustfmt.toml and rust-toolchain.toml `tree` keeps held to what `tools` (chatkord-tools
     repository) and `extras` (the tree's clippy.extra.toml paths, relative) write; the count of failures."""
     with (tools / CLIPPY).open("rb") as file:
         owner = tomllib.load(file)
-    failed = sum(held(tree / name, (tools / name).read_bytes(), "is not the protocol repository's") for name in SHARED)
+    failed = sum(held(tree / name, (tools / name).read_bytes(), "is not chatkord-tools'") for name in SHARED)
     parsed = {}
     for extra_path in extras:
         with (tree / extra_path).open("rb") as file:
@@ -90,9 +90,9 @@ def configs(tree, tools, extras):
     if root_extra in parsed:
         root, _ = merged(owner, parsed[root_extra])
     else:
-        failed += held(tree / CLIPPY, (tools / CLIPPY).read_bytes(), "is not the protocol repository's")
+        failed += held(tree / CLIPPY, (tools / CLIPPY).read_bytes(), "is not chatkord-tools'")
     for extra_path, extra in sorted(parsed.items()):
-        base, above = (owner, "the protocol repository's") if extra_path == root_extra else (root, "a clippy.toml above")
+        base, above = (owner, "chatkord-tools'") if extra_path == root_extra else (root, "a clippy.toml above")
         text, refused = written(base, extra)
         for key in refused:
             print(f"FAIL: {extra_path}: {key} is set by {above} too")
@@ -124,7 +124,7 @@ def self_test():
         extras = [PurePosixPath(EXTRA), PurePosixPath("crate", EXTRA)]
         configs(tree, tools, extras)
         if tomllib.loads((tree / CLIPPY).read_text()) != {"a": 1, "list": ["x", "y"]}:
-            wrong.append("a root's extra is added to the protocol's")
+            wrong.append("a root's extra is added to the shared one")
         if tomllib.loads((tree / "crate" / CLIPPY).read_text()) != {"a": 1, "list": ["x", "y", "z"]}:
             wrong.append("a crate's extra is added to its root's")
         (tree / "crate" / EXTRA).write_bytes(b"a = 2\n")

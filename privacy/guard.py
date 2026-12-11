@@ -33,9 +33,9 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-# The tools are this script's repository (the protocol, which an app holds at `protocol/`); the tree is the repository
-# the guard is run in, whose files it scans. Inside the protocol repository they are one folder.
-TOOLS = Path(__file__).resolve().parents[2]
+# The tools are this script's repository (chatkord-tools, which an app holds at `tools/`); the tree is the repository
+# the guard is run in, whose files it scans. Inside chatkord-tools they are one folder.
+TOOLS = Path(__file__).resolve().parents[1]
 
 
 def tree_root() -> Path:
@@ -45,7 +45,7 @@ def tree_root() -> Path:
 
 
 ROOT = tree_root()
-# The shapes are the protocol's alone; a tree adds only its allowances, as top-level `[[allowlists]]` (`targetRules`
+# The shapes are chatkord-tools' alone; a tree adds only its allowances, as top-level `[[allowlists]]` (`targetRules`
 # names a shape's id). Joined as text, since an app config extending this one would pass gitleaks' extend depth.
 CONFIG = TOOLS / ".gitleaks.toml"
 TREE_ALLOW_PATH = "scripts/privacy/allow.gitleaks.toml"

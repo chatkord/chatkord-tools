@@ -1,20 +1,13 @@
+# No packages: this manifest is only the owner of the lint table below. Cargo shares no table across workspaces, so
+# each app and the protocol restate it at their roots, and `mise run gate:lints` holds the copies equal.
 [workspace]
 resolver = "3"
-members = ["proto", "report", "report/derive"]
-# The fuzz targets are cargo-fuzz's own workspace (fuzz/Cargo.toml).
-exclude = ["fuzz"]
 
-[workspace.package]
-edition = "2024"
-license = "MIT OR Apache-2.0"
-publish = false
-
-# The one owner of the lints every Chatkord workspace states; `gate:lints` holds each app's table equal to this one
-# (scripts/gate/lints.py), since cargo shares no table across workspaces.
+# The lints every Chatkord workspace states (gate/lints.py).
 [workspace.lints.rust]
 missing_docs = "warn"
 unnameable_types = "warn"
-# cargo-fuzz builds every crate with `--cfg fuzzing` (fuzz/).
+# cargo-fuzz builds every crate with `--cfg fuzzing` (the protocol's fuzz/).
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 unsafe_op_in_unsafe_fn = "warn"
 rust_2018_idioms = { level = "warn", priority = -1 }

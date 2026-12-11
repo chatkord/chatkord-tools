@@ -3,14 +3,14 @@
 # failure, which `lefthook check-install` does not see. One that is not is put back by `mise run hooks`, then checked
 # again. Under CI and in the builder no commit is made, so there is nothing to check.
 set -euo pipefail
-TOOLS="$(cd "$(dirname "$0")/../.." && pwd)"
+TOOLS="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$(git rev-parse --show-toplevel)"
 if [[ -n "${CI:-}" || -n "${CHATKORD_IN_BUILDER:-}" ]]; then
   echo "gate: the git hooks not checked (no commit is made under CI or in the builder)"
   exit 0
 fi
 # shellcheck source=../find-python.sh
-. "$TOOLS/scripts/find-python.sh"
+. "$TOOLS/find-python.sh"
 [[ -n "${PYTHON:-}" ]] || { echo "FAIL: no Python $PYTHON_FLOOR+"; exit 1; }
 # A hook is a top-level entry with commands, jobs or scripts; the rest are lefthook's settings.
 mapfile -t hooks < <(lefthook dump --format json | $PYTHON -I -c '

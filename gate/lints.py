@@ -1,5 +1,5 @@
 """Every workspace states the same lints: cargo shares no table across workspaces, so each root restates the table
-the protocol repository owns (its root manifest's `[workspace.lints]`, read beside this script) and this holds the
+chatkord-tools owns (its root manifest's `[workspace.lints]`, read beside this script) and this holds the
 copies equal. A root is a directory with a tracked Cargo.lock in the tree this runs in; a package states `[lints]
 workspace = true` under a root that is a workspace, and its own `[lints]` where it is the root.
 
@@ -10,7 +10,7 @@ import sys
 import tomllib
 from pathlib import Path, PurePosixPath
 
-OWNER = Path(__file__).resolve().parents[2] / "Cargo.toml"
+OWNER = Path(__file__).resolve().parents[1] / "Cargo.toml"
 
 
 def lints_of(manifest):

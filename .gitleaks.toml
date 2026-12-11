@@ -1,6 +1,6 @@
 # The privacy guard's shapes, on gitleaks' own secret rules. Nothing here names a real value: the
 # maintainer's own terms are read at run time from the gitignored LAB.local.md (or CI's PRIVACY_TERMS secret) and joined
-# to this, with the scanned repository's scripts/privacy/allow.gitleaks.toml, by scripts/privacy/guard.py. A finding
+# to this, with the scanned repository's scripts/privacy/allow.gitleaks.toml, by privacy/guard.py. A finding
 # prints `path:line: rule`, never the text.
 title = "Chatkord privacy guard"
 
@@ -45,7 +45,7 @@ regexes = [
   '''^\d\.\d\.\d\.\d$''',
 ]
 
-# A private host name is scripts/privacy/guard.py's own rule: in source code it reads only strings and comments.
+# A private host name is privacy/guard.py's own rule: in source code it reads only strings and comments.
 
 [[rules]]
 id = "personal-path"

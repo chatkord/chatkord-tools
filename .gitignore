@@ -1,0 +1,8 @@
+target/
+build/
+*.log
+__pycache__/
+.DS_Store
+# Private notes, LAB.local.md among them: real hosts and devices never leave this machine.
+*.local.md
+.venv/

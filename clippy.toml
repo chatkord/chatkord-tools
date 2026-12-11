@@ -1,5 +1,5 @@
 # Every workspace's: clippy reads the nearest clippy.toml up the tree, so this one serves them all; an app or a crate
-# with rules of its own gets a clippy.toml written from this and its clippy.extra.toml (scripts/gate/clippy_configs.py).
+# with rules of its own gets a clippy.toml written from this and its clippy.extra.toml (gate/clippy_configs.py).
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true

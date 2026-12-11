@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A doc section cited in a comment names a heading that exists.
 
-Comments and config cite a doc's section by its quoted title, `wire/README.md "Versions"`, which lychee
+Comments and config cite a doc's section by its quoted title after the file's name, which lychee
 (Markdown only) never reads. This checks each such citation outside Markdown names a heading in that file; a citation
 of a file that is not there fails too. A finding prints `path:line: cited heading not found`, never the text.
 
@@ -49,7 +49,7 @@ def tracked(root):
     ).stdout.decode().split("\0")
     files = {}
     for path in filter(None, listed):
-        if path.endswith(".md") or path.startswith(("upstream/", "protocol/")) or not (root / path).is_file():
+        if path.endswith(".md") or path.startswith(("upstream/", "protocol/", "tools/")) or not (root / path).is_file():
             continue
         try:
             files[path] = (root / path).read_text(encoding="utf-8")

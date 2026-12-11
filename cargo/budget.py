@@ -70,7 +70,7 @@ def jobs(limit, cores, peak, heaviest=0):
 
 def tree_settings(start=None):
     """The nearest TREE_FILE at or above `start`, read, or {} when there is none. `start` defaults to this file's
-    folder, so an app that holds the protocol as a submodule finds its own wherever the build was started."""
+    folder, so an app that holds chatkord-tools as a submodule finds its own wherever the build was started."""
     here = Path(start or Path(__file__).parent).resolve()
     for folder in (here, *here.parents):
         if (folder / TREE_FILE).is_file():
