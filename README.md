@@ -7,7 +7,7 @@ record of a gate pass, the checks the git hooks run, and the lint table and Rust
 |---|---|
 | `privacy/` | The privacy guard (`run.sh` launches it, `guard.py` holds its rules) and the shapes in `.gitleaks.toml` |
 | `cargo/` | The build budget: `budget.py`, `run.sh` and `guarded.sh` run a command under it, `rustc.sh` is cargo's wrapper |
-| `gate/` | The shared tasks (`tasks.toml`) and the stages they run over any tree (the pins, hooks, formatting, links, lints, cargo-deny), the record of a pass (`record.py`, `pushed.sh`) and the checks' self-tests (`rules.sh`) |
+| `gate/` | The shared tasks (`tasks.toml`) and the stages they run over any tree (the pins, hooks, formatting, links, lints, cargo-deny), the record of a pass (`record.py`, `pushed.sh`), the weekly watch of a Dockerfile's base-image digests (`images.py FILE...`) and the checks' self-tests (`rules.sh`) |
 | `hooks/` | The commit-message hook and the agents' edit hook |
 | `find-python.sh`, `check_commit_msg.py` | The Python floor every script sources, and the commit subject's rule |
 | `Cargo.toml`, `clippy.toml`, `rustfmt.toml`, `rust-toolchain.toml` | The lint table (`[workspace.lints]`, no packages), the base clippy settings, the formatting and the Rust toolchain |
@@ -38,7 +38,8 @@ of its own. `gate:pinned` checks every submodule `.gitmodules` names is its pinn
 `mise install` installs every tool at the version `mise.toml` pins, and `mise run hooks` installs the git hooks.
 
 - `mise run gate:fast` before every commit: the hooks, the privacy guard on this tree, links, the lint table, and the
-  self-tests of the budget, the record, the lints, the clippy settings, the cited headings and the commit message rule.
+  self-tests of the budget, the record, the lints, the clippy settings, the base-image watch, the cited headings and
+  the commit message rule.
 - `mise run gate` on demand, and before anything reaches `main`: the fast checks, then a pass on a clean tree
   recorded (`build/gate/passed/`); the pre-push hook refuses a push to `main` whose tip has none.
 
