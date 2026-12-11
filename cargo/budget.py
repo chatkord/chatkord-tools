@@ -254,14 +254,16 @@ class Ledger:
     only under the lock of the machine's build lock file."""
 
     def __init__(self, path, lock_file, alive=lambda pid, start: start_time(pid) == start, avail=lambda: None,
-                 use=lambda pid, start: None, clock=time.time):
+                 use=lambda pid, start: None, resident=lambda pid, start: None, clock=time.time):
         """`avail()` is the bytes the machine has free by what is in use (None: not asked), `use(pid, start)` what a
-        run's scope holds now (None: unknown), `clock()` the time in seconds."""
+        run's scope holds now (None: unknown), `resident(pid, start)` what the process `pid` and its descendants hold in
+        memory now (None: unknown), `clock()` the time in seconds."""
         self.path = path
         self.lock_file = lock_file
         self.alive = alive
         self.avail = avail
         self.use = use
+        self.resident = resident
         self.clock = clock
 
     def holds(self, state):
@@ -277,7 +279,11 @@ class Ledger:
     def room(self, state, limit):
         """The bytes a run may take beside `state`: the budget less what the runs take, and, when this machine says
         what it has free, that less the margin, either less the raise now held, whose rustc has yet to use it."""
-        asked = state["raises"][0]["bytes"] if state["raises"] else 0
+        asked = 0
+        if state["raises"]:
+            first = state["raises"][0]
+            # The rustc's memory is already in its run's scope, which `holds` counts.
+            asked = max(0, first["bytes"] - (self.resident(first["pid"], first["start"]) or 0))
         free = limit - self.holds(state)
         available = self.avail()
         if available is not None:
@@ -579,6 +585,32 @@ def scope_use(pid, start):
         return None
 
 
+def process_tree_use(pid, start):
+    """What the process `pid` started at `start` and every process under it hold in memory (resident, from /proc), or
+    None when it cannot be read (not Linux, gone, or a reused pid)."""
+    if not sys.platform.startswith("linux") or start_time(pid) != start:
+        return None
+    parents = {}
+    for folder in Path("/proc").iterdir():
+        if not folder.name.isdigit():
+            continue
+        try:
+            fields = (folder / "stat").read_text(encoding="utf-8").rpartition(")")[2].split()
+            pages = int(fields[21])
+            parents[int(folder.name)] = (int(fields[1]), pages)
+        except (OSError, ValueError, IndexError):
+            continue
+    tree = {pid}
+    grew = True
+    while grew:
+        grew = False
+        for child, (parent, _) in parents.items():
+            if parent in tree and child not in tree:
+                tree.add(child)
+                grew = True
+    return sum(parents[member][1] for member in tree if member in parents) * os.sysconf("SC_PAGE_SIZE")
+
+
 def lock_path(version=LEDGER_VERSION):
     """The file whose lock is held while a build reads or changes the ledger of `version`: a version before the first
     named one has the one name every such copy of this script used."""
@@ -668,7 +700,7 @@ def run(cmd):
         # A wrapper stopped by a signal still stops its build and gives its memory back.
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(number, lambda number, frame: sys.exit(128 + number))
-    ledger = Ledger(ledger_path(), lock_path(), avail=memory_available, use=scope_use)
+    ledger = Ledger(ledger_path(), lock_path(), avail=memory_available, use=scope_use, resident=process_tree_use)
     unit = f"chatkord-build-{pid}-{start}"
     child = None
     free_run = script_free(cmd, os.environ)
@@ -749,7 +781,7 @@ def run_heavy(cmd):
         raise SystemExit("FAIL: this rustc cannot tell its own start time, which its raise is known by")
     for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, lambda number, frame: sys.exit(128 + number))
-    ledger = Ledger(ledger_path(), lock_path(), avail=memory_available, use=scope_use)
+    ledger = Ledger(ledger_path(), lock_path(), avail=memory_available, use=scope_use, resident=process_tree_use)
     total = limits(total_memory(), os.environ.get("CHATKORD_BUDGET_GB"))[0]
     raised = False
     base = int(os.environ["CHATKORD_BUDGET"])
@@ -980,6 +1012,8 @@ def self_test_raise():
     chained = wrapper_env("ui_slint", "u", 7 * GIB, {"RUSTC_WRAPPER": "sccache"})
     if chained.get("CHATKORD_RUSTC_WRAPPER") != "sccache" or chained.get("RUSTC_WRAPPER") != str(RUSTC_WRAPPER):
         wrong.append(f"the wrapper does not keep the person's: {chained}")
+    if sys.platform.startswith("linux") and process_tree_use(os.getpid(), start_time(os.getpid())) in (None, 0):
+        wrong.append("process_tree_use(own pid) read nothing")
     if sys.platform != "win32":
         for extra, args, expected in (
             ({}, ["echo", "--crate-name", "other"], "--crate-name other"),
@@ -1014,6 +1048,15 @@ def self_test_raise():
         for name, step, expected in steps:
             if step() != expected or not within():
                 wrong.append(f"raise: {name}")
+        before = ledger.room(state(), limit)
+        used = {11: 3 * GIB}
+        ledger.resident = lambda pid, start: used.get(pid)
+        if ledger.room(state(), limit) - before != 3 * GIB:
+            wrong.append("raise: a rustc's own memory was deducted from its raise a second time")
+        used[11] = 9 * GIB
+        if ledger.room(state(), limit) - before != 7 * GIB:
+            wrong.append("raise: a rustc past its raise took the room below zero")
+        ledger.resident = lambda pid, start: None
         living.discard((11, "x"))
         if ask(12, "y", "B's") is not True or not within():
             wrong.append("raise: a waiting raise was not given the room when the first ended")
