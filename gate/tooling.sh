@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The tooling is checked as code: every tracked shell script by shellcheck, every workflow and action by actionlint and
-# zizmor (offline: its audits that ask GitHub are CI's), and the versions the tooling names agree (gate/versions.py).
+# zizmor (offline: its audits that ask GitHub are CI's), and every pin is named as pins.toml says (gate/pins.py).
 # Each tool runs from the tree's own mise.toml; one that is missing fails, never passes.
 set -euo pipefail
 TOOLS="$(cd "$(dirname "$0")/.." && pwd)"
@@ -19,4 +19,4 @@ if [[ -d .github/workflows ]]; then
   # Low findings are advice (the `$/` form of a local reusable workflow is one); medium and above fail.
   zizmor --offline --no-progress --quiet --min-severity medium .github
 fi
-$PYTHON -I "$TOOLS/gate/versions.py"
+$PYTHON -I "$TOOLS/gate/pins.py" check

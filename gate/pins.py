@@ -1,0 +1,215 @@
+"""Every pin is named once, in chatkord-tools' pins.toml, and everywhere else only as it says: an action's commit, an
+image's digest, a tool's version, the mise a builder carries. `check` fails for each consumer in the tree that names a
+pin another way, or one the registry lacks; `write` makes the consumers say what the registry says. The watcher reads
+the same file (`list`), so a pin has one owner and no second copy to forget.
+
+Usage: pins.py check [ROOT] | write [ROOT] | list KIND | --self-test
+"""
+import re
+import subprocess
+import sys
+import tempfile
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+REGISTRY = Path(__file__).resolve().parents[1] / "pins.toml"
+# Other repositories' files, read by their own gate.
+SKIP = ("tools/", "protocol/")
+USES = re.compile(r"(?m)^(\s*(?:-\s*)?uses:\s*)([\w.-]+/[\w.-]+)((?:/[\w./-]+)?)@([0-9a-f]{40})([ \t]*#[ \t]*\S+)?")
+IMAGE = re.compile(r"((?:docker\.io|ghcr\.io)/[\w./-]+:[\w.-]+)@sha256:([0-9a-f]{64})")
+MISE_ARG = re.compile(r"(?m)^(ARG MISE_VERSION=)(\S+)$|^(ARG MISE_SHA256=)(\S+)$")
+MIN_VERSION = re.compile(r'(?m)^(min_version\s*=\s*")([^"]+)(")')
+TOOL = re.compile(r'(?m)^(\s*)"([\w:./-]+)"(\s*=\s*)(?:"([^"]+)"|\{[^}\n]*?\bversion\s*=\s*"([^"]+)")')
+
+
+@dataclass(frozen=True)
+class Finding:
+    path: str
+    line: int
+    what: str
+    start: int
+    end: int
+    want: str | None  # None: the registry has no such pin
+
+    def __str__(self):
+        return f"{self.path}:{self.line}: {self.what}"
+
+
+def registry(path=REGISTRY):
+    return tomllib.loads(path.read_text(encoding="utf-8"))
+
+
+def tracked(root):
+    names = subprocess.run(["git", "ls-files", "-z"], cwd=root, check=True, capture_output=True, text=True).stdout
+    return [n for n in names.split("\0") if n and not n.startswith(SKIP) and n != "pins.toml" and (Path(root) / n).is_file()]
+
+
+def line_of(text, index):
+    return text.count("\n", 0, index) + 1
+
+
+def scan_text(name, text, pins):
+    found = []
+    images = {full.split("@")[0]: full for full in pins["images"].values()}
+
+    def add(index, end, what, want):
+        found.append(Finding(name, line_of(text, index), what, index, end, want))
+
+    for m in USES.finditer(text):
+        repo = m[2]
+        want = pins["actions"].get(repo)
+        if want is None:
+            add(m.start(4), m.end(), f"action {repo} is not in the registry", None)
+        elif f"{m[4]}{m[5] or ''}".split("#")[0].strip() != want.split("#")[0].strip() or (m[5] or "").strip() != "#" + want.split("#")[1]:
+            add(m.start(4), m.end(), f"action {repo} is not as the registry pins it", want)
+    for m in IMAGE.finditer(text):
+        full = m[0]
+        if full in images.values():
+            continue
+        want = images.get(m[1])
+        add(m.start(), m.end(), f"image {m[1]} is " + ("not the digest the registry pins" if want else "not in the registry"), want)
+    if name.endswith(("Containerfile", "Dockerfile")):
+        for m in MISE_ARG.finditer(text):
+            key, value, which = (("version", m[2], m.start(2)) if m[1] else ("sha256", m[4], m.start(4)))
+            if value != pins["mise"][key]:
+                add(which, which + len(value), f"mise {key} is not the registry's", pins["mise"][key])
+    if name.endswith("mise.toml"):
+        for m in MIN_VERSION.finditer(text):
+            if m[2] != pins["mise"]["version"]:
+                add(m.start(2), m.end(2), "min_version is not the registry's mise", pins["mise"]["version"])
+        in_tools = False
+        offset = 0
+        for raw in text.splitlines(keepends=True):
+            if raw.startswith("["):
+                in_tools = raw.strip() == "[tools]"
+            elif in_tools and (m := TOOL.match(raw)):
+                version = m[4] or m[5]
+                start = offset + (m.start(4) if m[4] else m.start(5))
+                want = pins["tools"].get(m[2])
+                if want is None:
+                    add(offset, offset + len(raw), f"tool {m[2]} is not in the registry", None)
+                elif version != want:
+                    add(start, start + len(version), f"tool {m[2]} is {version}, the registry pins {want}", want)
+            offset += len(raw)
+    return found
+
+
+def check(root, pins):
+    found = []
+    for name in tracked(root):
+        try:
+            text = (Path(root) / name).read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        found += scan_text(name, text, pins)
+    return found
+
+
+def write(root, pins):
+    """Makes every consumer say what the registry says; those the registry lacks are left, and returned."""
+    left = []
+    by_file = {}
+    for finding in check(root, pins):
+        (by_file.setdefault(finding.path, []).append(finding) if finding.want is not None else left.append(finding))
+    for name, findings in by_file.items():
+        path = Path(root) / name
+        text = path.read_text(encoding="utf-8")
+        for f in sorted(findings, key=lambda f: -f.start):
+            want = f.want
+            if "action" in f.what:
+                sha, _, release = want.partition(" # ")
+                want, end = sha + f" # {release}", f.end
+                old = text[f.start:f.end]
+                tail = re.match(r"[0-9a-f]{40}(?:[ \t]*#[ \t]*\S+)?", old)
+                end = f.start + (tail.end() if tail else len(old))
+                text = text[:f.start] + want + text[end:]
+            elif "image" in f.what:
+                text = text[:f.start] + want + text[f.end:]
+            else:
+                text = text[:f.start] + want + text[f.end:]
+        path.write_text(text, encoding="utf-8", newline="\n")
+    return left
+
+
+def self_test():
+    AT = "@"  # a name before it would read as an address to the privacy guard
+    pins = {"actions": {"o/act": "a" * 40 + " # v1.0.0"},
+            "images": {"base": "docker.io/library/rust:1-trixie" + AT + "sha256:" + "b" * 64},
+            "mise": {"version": "2026.10.25", "sha256": "c" * 64},
+            "tools": {"aqua:x/y": "1.2.3", "cargo:z": "0.1.0"}}
+    right = {
+        ".github/workflows/a.yml": f"steps:\n  - uses: o/act{AT}{'a' * 40} # v1.0.0\n  - uses: o/act/sub{AT}{'a' * 40} # v1.0.0\n",
+        "Containerfile": f"FROM docker.io/library/rust:1-trixie{AT}sha256:{'b' * 64} AS base\nARG MISE_VERSION=2026.10.25\nARG MISE_SHA256={'c' * 64}\n",
+        "mise.toml": 'min_version = "2026.10.25"\n[tools]\n"aqua:x/y" = "1.2.3"\n"cargo:z" = { version = "0.1.0", os = ["linux"] }\n',
+        "scripts/s.sh": f"IMAGE=docker.io/library/rust:1-trixie{AT}sha256:{'b' * 64}\n",
+    }
+    wrong_files = {
+        ".github/workflows/a.yml": f"steps:\n  - uses: o/act{AT}{'d' * 40} # v0.9\n  - uses: o/other{AT}{'d' * 40} # v1\n",
+        "Containerfile": f"FROM docker.io/library/rust:1-trixie{AT}sha256:{'e' * 64} AS base\nARG MISE_VERSION=2026.9.1\nARG MISE_SHA256={'f' * 64}\n",
+        "mise.toml": 'min_version = "2026.9.1"\n[tools]\n"aqua:x/y" = "1.2.0"\n"cargo:z" = { version = "0.0.9", os = ["linux"] }\n"cargo:w" = "1"\n',
+        "scripts/s.sh": f"IMAGE=docker.io/library/debian:12{AT}sha256:{'e' * 64}\nIMAGE2=docker.io/library/rust:1-trixie{AT}sha256:{'e' * 64}\n",
+    }
+    cases = {}
+
+    def tree(files):
+        scratch = tempfile.TemporaryDirectory()
+        root = Path(scratch.name)
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        for name, text in files.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text, encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+        return scratch, root
+
+    scratch, root = tree(right)
+    with scratch:
+        cases["a tree that names every pin as the registry does passes"] = check(root, pins) == []
+    scratch, root = tree(wrong_files)
+    with scratch:
+        found = check(root, pins)
+        said = " | ".join(str(f) for f in found)
+        cases["a wrong action commit is named"] = "a.yml:2: action o/act is not as" in said
+        cases["an action the registry lacks is named"] = "o/other is not in the registry" in said
+        cases["an image on another digest is named, wherever it is restated"] = said.count("image docker.io/library/rust:1-trixie is not the digest") == 2
+        cases["an image the registry lacks is named"] = "docker.io/library/debian:12 is not in the registry" in said
+        cases["a mise version, its checksum and its floor are named"] = "mise version is not" in said and "mise sha256 is not" in said and "min_version is not" in said
+        cases["a tool on another version, and one the registry lacks, are named"] = "aqua:x/y is 1.2.0" in said and "cargo:z is 0.0.9" in said and "cargo:w is not in the registry" in said
+        left = write(root, pins)
+        after = check(root, pins)
+        cases["write makes the consumers say what the registry says, and leaves what it lacks"] = (
+            {f.what for f in after} == {f.what for f in left} and len(left) == 3 and all("not in the registry" in f.what for f in after))
+        cases["a rewritten action line keeps its release comment"] = f"o/act{AT}{'a' * 40} # v1.0.0\n" in (root / ".github/workflows/a.yml").read_text(encoding="utf-8")
+    wrong = [name for name, ok in cases.items() if not ok]
+    for name in wrong:
+        print(f"pins self-test: wrong answer for {name}", file=sys.stderr)
+    if not wrong:
+        print("pins self-test: every shape is answered")
+    return 1 if wrong else 0
+
+
+def main(args):
+    match args:
+        case ["--self-test"]:
+            return self_test()
+        case ["list", kind]:
+            for key, value in registry()[kind].items():
+                print(key, value)
+            return 0
+        case [("check" | "write") as mode, *rest] if len(rest) <= 1:
+            root = Path(rest[0]) if rest else Path(subprocess.run(["git", "rev-parse", "--show-toplevel"], check=True, capture_output=True, text=True).stdout.strip())
+            pins = registry()
+            if mode == "write":
+                found = write(root, pins)
+            else:
+                found = check(root, pins)
+            for f in found:
+                print(f"FAIL: {f}", file=sys.stderr)
+            return 1 if found else 0
+        case _:
+            print(__doc__)
+            return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

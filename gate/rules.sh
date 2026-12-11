@@ -16,4 +16,4 @@ $PYTHON -I "$TOOLS/gate/images.py" --self-test
 $PYTHON -I "$TOOLS/check_commit_msg.py" --self-test
 $PYTHON -I "$TOOLS/cargo/budget.py" --self-test
 bash "$TOOLS/gate/pinned.sh" --self-test
-$PYTHON -I "$TOOLS/gate/versions.py" --self-test
+$PYTHON -I "$TOOLS/gate/pins.py" --self-test

@@ -40,8 +40,7 @@ of its own. `gate:pinned` checks every submodule `.gitmodules` names is its pinn
 - `mise run gate:fast` before every commit: the hooks, the privacy guard on this tree, links, the lint table, and the
   self-tests of the budget, the record, the lints, the clippy settings, the base-image watch, the cited headings and
   the commit message rule, and the tooling as code (`gate/tooling.sh`: shellcheck over the shell scripts, actionlint
-  and zizmor over the workflows, `gate/versions.py` for one mise floor and one version of each tool a tree shares with
-  these tools). It builds nothing.
+  and zizmor over the workflows, `gate/pins.py` for every pin named as `pins.toml` says). It builds nothing.
 - `mise run gate` on demand, and before anything reaches `main`: the fast checks, then a pass on a clean tree
   recorded (`build/gate/passed/`); the pre-push hook refuses a push to `main` whose tip has none. A pass records what
   it ran short of without leaving it out by choice (the private terms not read, the lab tests that said `SKIPPED`, the
