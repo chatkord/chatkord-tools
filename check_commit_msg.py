@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A commit's subject is a Conventional Commit of at most 72 characters, and its body, when it has one, starts after a
-blank line, keeps to 72 columns (a footer line or a link, which cannot be wrapped, aside) and carries no attribution
-trailer. git's own merge subjects, and fixup or squash subjects an interactive rebase folds away, pass as they are.
+blank line, keeps to 72 columns (a trailer in the last paragraph or a link, which cannot be wrapped, aside) and carries
+no attribution: no Co-authored-by trailer, no AI sign-off and no "generated with/by" line naming one. git's own merge
+subjects, and fixup or squash subjects an interactive rebase folds away, pass as they are.
 
 Usage: check_commit_msg.py FILE (the message, as the commit-msg hook is given it) | --self-test
 """
@@ -14,9 +15,11 @@ CONVENTIONAL = re.compile(rf"^(?P<type>{'|'.join(TYPES)})(?:\([\w./-]+\))?(?P<ba
 # The Conventional Commits footer that marks a breaking change beside `!`.
 BREAKING = re.compile(r"^BREAKING[ -]CHANGE: ", re.MULTILINE)
 GIT_OWN = re.compile(r"^(?:Merge |fixup! |squash! |amend! )")
-# A footer is `Token: value`; a link is one word. Neither can be wrapped.
-UNWRAPPABLE = re.compile(r"^(?:[A-Z][\w-]*: \S|.*\bhttps?://\S+$|\S+$)")
-ATTRIBUTION = re.compile(r"^(?:co-authored-by:|generated with |signed-off-by: .*\b(?:claude|anthropic)\b)", re.IGNORECASE)
+# A trailer is `Token: value`, and only git's trailer block, the last paragraph, holds them; a link is one word.
+TRAILER = re.compile(r"^[A-Za-z][\w-]*: \S")
+UNWRAPPABLE = re.compile(r"^(?:.*\bhttps?://\S+|\S+)$")
+ATTRIBUTION_TRAILER = re.compile(r"^(?:co-authored-by:|signed-off-by: .*\b(?:claude|anthropic)\b)", re.IGNORECASE)
+ATTRIBUTION_LINE = re.compile(r"\bgenerated (?:with|by)\b.*\b(?:claude|anthropic)\b", re.IGNORECASE)
 SCISSORS = "# ------------------------ >8 ------------------------"
 
 
@@ -24,6 +27,14 @@ def body(message):
     """The lines after the subject, as git keeps them: comments and what follows the scissors line dropped."""
     kept = [line.rstrip() for line in message.split(SCISSORS)[0].splitlines() if not line.startswith("#")]
     return kept[1:]
+
+
+def trailer_block(lines):
+    """The indices of the trailer lines in the body's last paragraph, when that paragraph starts with one."""
+    start = max((i + 1 for i, text in enumerate(lines) if not text), default=0)
+    if start >= len(lines) or not TRAILER.match(lines[start]):
+        return set()
+    return {i for i in range(start, len(lines)) if TRAILER.match(lines[i])}
 
 
 def subject(message):
@@ -54,10 +65,12 @@ def refusal(message):
     lines = body(message)
     if lines and lines[0]:
         return "the subject is followed by a blank line, then the body"
+    trailers = trailer_block(lines)
     for number, text in enumerate(lines, start=2):
-        if ATTRIBUTION.match(text):
-            return f"line {number} is an attribution trailer; a commit carries none"
-        if len(text) > MOST and not UNWRAPPABLE.match(text):
+        trailer = number - 2 in trailers
+        if (trailer and ATTRIBUTION_TRAILER.match(text)) or ATTRIBUTION_LINE.search(text):
+            return f"line {number} is an attribution; a commit carries none"
+        if len(text) > MOST and not (trailer or UNWRAPPABLE.match(text)):
             return f"line {number} is {len(text)} columns; the body is wrapped at {MOST}"
     return None
 
@@ -75,6 +88,8 @@ def self_test():
         "fix: a link\n\nSee https://example.invalid/" + "p" * 90,
         "fix: a scissors\n\nshort\n# ------------------------ >8 ------------------------\n" + "d" * 100,
         "fix: a comment\n\n# " + "c" * 100,
+        "fix: trailers\n\nWhy.\n\nMeasured: " + "m" * 70 + "\n  wrapped\nProved-by: x " + "t" * 70,
+        "fix: a tool named\n\nGenerated with protoc, as wire/README.md says.",
     ]
     refused = [
         "build(deps): " + "x" * 60,  # 73
@@ -85,6 +100,10 @@ def self_test():
         "fix: no blank line\nbody starts at once",
         "fix: a long line\n\n" + "word " * 20,
         "fix: attributed\n\nWhy.\n\nCo-Authored-By: Ada <ada@example.invalid>",
+        "fix: a footer mid-body\n\nNote: " + "word " * 20 + "\n\nProved-by: x y",
+        "fix: a long trailer continued\n\nWhy.\n\nProved-by: x\n" + "word " * 20,
+        "fix: generated\n\nWhy.\n\nGenerated with Claude Code",
+        "fix: signed\n\nWhy.\n\nSigned-off-by: Claude <claude@example.invalid>",
     ]
     wrong = [m for m in passes if refusal(m)] + [m for m in refused if not refusal(m)]
     for message in wrong:
