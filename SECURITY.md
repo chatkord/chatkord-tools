@@ -18,4 +18,5 @@ defends the rest is its own repository's.
 
 ## Supported versions
 
-Only the latest release is supported: a fix is not back-ported.
+There are no releases: a repository pins a commit. A fix lands on `main` as a new commit, which each repository
+moves its pin to; an older commit is not patched.

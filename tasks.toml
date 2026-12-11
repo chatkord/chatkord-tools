@@ -1,6 +1,5 @@
 # This repository's own gate (README.md#the-gate): `mise run gate` on demand and before main, `mise run gate:fast`
-# before every commit. Each task is one bash script (Git Bash on Windows) under gate/, the same ones an app runs on its
-# own tree as tools/gate/...
+# before every commit. The stages it shares with every repository are gate/tasks.toml's.
 ["gate:fast"]
 description = "The git hooks, the privacy guard, links, the lint table and the tools' own self-tests"
 depends = ["gate:hooks", "gate:privacy", "gate:links", "gate:lints", "gate:rules"]
@@ -10,22 +9,7 @@ run = "echo 'GATE: pass (fast)'"
 description = "The fast checks, recorded for a push to main"
 run = "bash gate/self.sh"
 
-[hooks]
-description = "Install the git hooks lefthook.yml names"
-run = "git config --unset core.hooksPath || true; lefthook install"
-
-["gate:hooks"]
-run = "bash gate/hooks.sh"
-
-["gate:privacy"]
-run = "bash gate/privacy.sh"
-
-["gate:links"]
-run = "bash gate/links.sh"
-
-["gate:lints"]
-run = "bash gate/lints.sh"
-
-# What a pass records, the budget, the lint table, the clippy settings and a commit message's shape answer their self-tests.
+# What a pass records, the cited headings, the lint table, the clippy settings, a commit message's shape, the budget
+# and the pin check answer their self-tests.
 ["gate:rules"]
 run = "bash gate/rules.sh"

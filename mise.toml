@@ -11,5 +11,9 @@ locked = true
 "aqua:gitleaks/gitleaks" = "8.30.1"
 "aqua:evilmartians/lefthook" = "2.2.2"
 
+# This repository's path from the root of a tree that runs its tasks (gate/tasks.toml).
+[vars]
+tools = "."
+
 [task_config]
-includes = ["tasks.toml"]
+includes = ["gate/tasks.toml", "tasks.toml"]

@@ -1,7 +1,10 @@
 """The memory every cargo run of a gate or a script builds within: the machine's memory less what the desktop keeps,
-shared by the builds on the machine through a ledger of reservations, each run's within its own: on Linux a cgroup
-scope (the kernel stops the build's own heaviest process when it goes over, never something outside it), on Windows a
-job object with a memory limit.
+shared by the builds on the machine through a ledger, each run held to its own cap: on Linux a cgroup scope (the
+kernel stops the build's own heaviest process when it goes over, never something outside it), on Windows a job object
+with a memory limit. A run is admitted by what the others use (their scopes' memory, the machine's MemAvailable less a
+margin, a heaviest-crate raise held whole until its rustc ends), a young run counted at its cap; and on Linux every
+run's cargo and rustc take their threads from one machine-wide GNU make jobserver (a fifo), so the cores are shared
+live. A script that compiles nothing (FREE_SCRIPTS) takes no place at all.
 
 Usage: budget.py run -- CMD...   (CMD under the budget; CHATKORD_BUDGET_GB sets it, in GB, instead of the rule)
                                  (the tree's scripts/gate/budget.toml `heaviest_gb`, or CHATKORD_HEAVIEST_GB: what its
@@ -29,18 +32,35 @@ GIB = 1024**3
 # Memory left for the desktop is the larger of the floor and the share.
 RESERVE_FLOOR = 4 * GIB
 RESERVE_SHARE = 0.25
-# What one test build's link peaks at.
-BUILD_JOB_PEAK = 2 * GIB
+# What one test build's link or lib rustc peaks at: the most of 3 measured builds' 40 rustcs was 1.14 GiB (screens test).
+BUILD_JOB_PEAK = int(1.25 * GIB)
 # What one clippy rustc peaks at.
 CHECK_JOB_PEAK = 1 * GIB
+# What the machine keeps free beyond the runs' own use when it admits another: the desktop's swell, a run's ramp.
+SAFETY_MARGIN = 3 * GIB
+# A run is taken at its claim until it has run this long, since its memory has not shown yet; after it, at what its
+# scope uses plus RUN_SLACK, the claim (its cap, which holds it) bounding both.
+RAMP_SECONDS = 20
+RUN_SLACK = GIB
 # A tree whose one crate takes far more than a job says so here, `heaviest_gb`, so the jobs beside it fit.
 TREE_FILE = Path("scripts/gate/budget.toml")
 # A run that ended within this share of the budget, non-zero, is taken to have been stopped by it.
 STOPPED_SHARE = 0.98
 # How often a run that does not fit yet looks at the ledger again.
 POLL_SECONDS = 2
-# The ledger's shape; one with only `held` and `waiting` is the earlier one, whose runs reserved their heaviest crate.
-LEDGER_VERSION = 2
+# Scripts that compile (almost) nothing, by file name, and the GB a run of one reserves, whichever tree starts it: the
+# one place that says so. CHATKORD_RUN_GB set by a person or a script wins.
+# (test-image.sh's cargo build runs in the builder container, outside the run's scope, which builder.sh caps at the
+# run's reservation with --memory: so the reservation is what its build may use, and its scope shows none of it.)
+# The scripts of those that compile nothing at all: they take no place in the ledger and never wait, their scope's cap
+# alone holding them.
+FREE_SCRIPTS = frozenset({"deny.sh"})
+LIGHT_SCRIPTS = {"deny.sh": 2, "test-image.sh": 4, "android.sh": 6}
+# The ledger's version, which names its files: a copy of this script that holds the lock for a whole run (the ones
+# before 3 did) shares none with this one, which sees what those runs use in the machine's available memory.
+LEDGER_VERSION = 3
+# The first version whose files carry its number in their names.
+FIRST_NAMED_VERSION = 3
 # Cargo's RUSTC_WRAPPER for a tree that names its heaviest crate.
 RUSTC_WRAPPER = Path(__file__).with_name("rustc.sh")
 
@@ -91,12 +111,17 @@ def heaviest(override_gb, start=None):
         raise ValueError(f"the heaviest crate's GB is not a number: {override_gb!r}") from None
 
 
-def share_of(free, limit, heavy):
-    """The bytes a run admitted beside `limit - free` reserved bytes sizes its jobs on, or None when it must wait:
-    what is free, less room for one more run like it, so a second build never waits for a first that took it all."""
+def share_of(free, limit, heavy, others=0):
+    """The bytes a run admitted beside `limit - free` reserved bytes sizes its jobs on, or None when it must wait. The
+    first run takes what is free less room for one more like it; with `others` runs held or waiting, a run takes its
+    fair share, `limit` over the runs there would be, at least its floor, never more than is free, so a queue of
+    runs each take what they can use and none the memory the rest need. Every reservation is at most what was free
+    when it was made, so they never add to more than `limit`."""
     floor = min(heavy + BUILD_JOB_PEAK, limit)
     if free < floor:
         return None
+    if others:
+        return min(free, max(floor, limit // (others + 1)))
     return free - floor if free - floor >= floor else min(free, max(floor, limit - floor))
 
 
@@ -105,6 +130,22 @@ def reservation(share, cores, heavy):
     it, never more than `share`."""
     need = max(heavy + (jobs(share, cores, peak, heavy) - 1) * peak for peak in (BUILD_JOB_PEAK, CHECK_JOB_PEAK))
     return min(need, share)
+
+
+def fair_cores(cores, runs):
+    """The cores a run's jobs are sized on where there is no job fifo (Windows) when `runs` runs (itself included) hold
+    the budget: its share of them, at least 2; a run alone keeps all of them."""
+    return min(cores, max(2, cores // max(1, runs)))
+
+
+# The variables that set how many threads a tool takes of its own, which no jobserver covers: nextest's tests (one per
+# core otherwise) and rayon's pools (build tools, some linkers).
+THREAD_VARIABLES = ("NEXTEST_TEST_THREADS", "RAYON_NUM_THREADS")
+
+
+def thread_env(threads, environ):
+    """The THREAD_VARIABLES the person did not set, each to `threads`."""
+    return {name: str(threads) for name in THREAD_VARIABLES if not environ.get(name)}
 
 
 def start_time(pid):
@@ -144,9 +185,9 @@ def stat_start(stat):
     return fields[19] if ")" in stat and len(fields) > 19 else None
 
 
-def ledger_path():
+def ledger_path(version=LEDGER_VERSION):
     """The file that lists the memory every running build has reserved and the runs waiting, in order."""
-    return lock_path().with_suffix(".ledger")
+    return lock_path(version).with_suffix(".ledger")
 
 
 class LedgerError(Exception):
@@ -165,7 +206,7 @@ def empty():
 
 # Each list's entries' fields; a held run's `raise` is the most it may ask on top of `bytes` for its heaviest crate.
 ENTRY_FIELDS = {
-    "held": {"pid": int, "start": str, "command": str, "bytes": int, "raise": int},
+    "held": {"pid": int, "start": str, "command": str, "bytes": int, "raise": int, "since": int},
     "waiting": {"pid": int, "start": str, "command": str},
     "raises": {"pid": int, "start": str, "command": str, "bytes": int},
 }
@@ -186,15 +227,41 @@ def entries_valid(state, lists):
 
 
 class Ledger:
-    """The builds on this machine: `held`, the reservations {pid, start, command, bytes, raise} of the running ones,
+    """The builds on this machine: `held`, the caps {pid, start, command, bytes, raise, since} of the running ones,
     `waiting`, the runs {pid, start, command} in the order they asked, and `raises`, the heaviest crates' rustcs
     {pid, start, command, bytes} in the order they asked, the first holding its bytes. It is read and replaced whole,
     only under the lock of the machine's build lock file."""
 
-    def __init__(self, path, lock_file, alive=lambda pid, start: start_time(pid) == start):
+    def __init__(self, path, lock_file, alive=lambda pid, start: start_time(pid) == start, avail=lambda: None,
+                 use=lambda pid, start: None, clock=time.time):
+        """`avail()` is the bytes the machine has free by what is in use (None: not asked), `use(pid, start)` what a
+        run's scope holds now (None: unknown), `clock()` the time in seconds."""
         self.path = path
         self.lock_file = lock_file
         self.alive = alive
+        self.avail = avail
+        self.use = use
+        self.clock = clock
+
+    def holds(self, state):
+        """The bytes the runs in `state` take of the machine: each at its claim while it is young or its use is not
+        known, after that at what its scope uses and `RUN_SLACK`, never above the claim (its cap holds it there)."""
+        now = self.clock()
+        total = 0
+        for entry in state["held"]:
+            used = None if now - entry["since"] < RAMP_SECONDS else self.use(entry["pid"], entry["start"])
+            total += entry["bytes"] if used is None else min(entry["bytes"], used + RUN_SLACK)
+        return total
+
+    def room(self, state, limit):
+        """The bytes a run may take beside `state`: the budget less what the runs take, and, when this machine says
+        what it has free, that less the margin, either less the raise now held, whose rustc has yet to use it."""
+        asked = state["raises"][0]["bytes"] if state["raises"] else 0
+        free = limit - self.holds(state)
+        available = self.avail()
+        if available is not None:
+            free = min(free, available - SAFETY_MARGIN)
+        return free - asked
 
     def update(self, change):
         """Reads the live entries under the lock, lets `change` return the state to keep and a result, writes the
@@ -217,8 +284,7 @@ class Ledger:
         return result
 
     def read(self):
-        """The ledger's state, empty when there is no file; LedgerError when it holds anything else. An earlier
-        ledger's runs reserved their heaviest crate whole, so each is read as holding no raise."""
+        """The ledger's state, empty when there is no file; LedgerError when it holds anything else."""
         try:
             with os.fdopen(open_private(self.path, os.O_RDONLY), encoding="utf-8") as file:
                 text = file.read()
@@ -228,35 +294,30 @@ class Ledger:
             state = json.loads(text)
             if entries_valid(state, ENTRY_FIELDS) and set(state) == set(empty()) and state["version"] == LEDGER_VERSION:
                 return state
-            earlier = {"held": {**ENTRY_FIELDS["held"]}, "waiting": ENTRY_FIELDS["waiting"]}
-            del earlier["held"]["raise"]
-            if entries_valid(state, earlier) and set(state) == set(earlier):
-                held = [{**entry, "raise": 0} for entry in state["held"]]
-                return {"version": LEDGER_VERSION, "held": held, "waiting": state["waiting"], "raises": []}
         except json.JSONDecodeError:
             pass
         raise LedgerError(f"the build ledger {self.path} holds what no build wrote; delete it while no build runs")
 
-    def admit(self, pid, start, command, limit, size, light=False, raise_bytes=0):
+    def admit(self, pid, start, command, limit, size, light=False, raise_bytes=0, prepare=lambda fresh: None):
         """Takes this run's place in the queue; when it is first, or `light`, and `size(free bytes)` gives the (bytes,
         share) it takes, reserves them, with `raise_bytes` it may ask later, and returns that pair, else returns the
-        commands it waits for."""
+        commands it waits for. When it is admitted `prepare(fresh)` runs under the lock, `fresh` when no run held."""
         def change(state):
             held, waiting = state["held"], state["waiting"]
             ours = [index for index, entry in enumerate(waiting) if (entry["pid"], entry["start"]) == (pid, start)]
             if not ours:
                 waiting.append({"pid": pid, "start": start, "command": command})
                 ours = [len(waiting) - 1]
-            # Admission leaves room for the largest raise any run may ask and only the first raise holds, so the
-            # first always fits; it ends with its rustc and the next takes that room: no raise waits forever.
-            asked = [entry["bytes"] for entry in state["raises"]]
-            room = max([raise_bytes, *(entry["raise"] for entry in held), *asked])
-            free = limit - sum(entry["bytes"] for entry in held) - room
-            sized = size(free) if ours[0] == 0 or light else None
+            # What the runs use, not what they reserved, and the raise a rustc holds but has yet to fill.
+            free = self.room(state, limit)
+            others = len(held) + len(waiting) - 1
+            sized = size(free, others) if ours[0] == 0 or light else None
             if sized is None:
                 return state, [entry["command"] for entry in held + waiting[: ours[0]]]
             waiting.pop(ours[0])
-            held.append({"pid": pid, "start": start, "command": command, "bytes": sized[0], "raise": raise_bytes})
+            prepare(not held)
+            held.append({"pid": pid, "start": start, "command": command, "bytes": sized[0], "raise": raise_bytes,
+                         "since": int(self.clock())})
             return state, sized
 
         return self.update(change)
@@ -270,11 +331,16 @@ class Ledger:
             if not ours:
                 raises.append({"pid": pid, "start": start, "command": command, "bytes": size})
                 ours = [len(raises) - 1]
-            if ours[0] == 0 and sum(entry["bytes"] for entry in state["held"]) + size <= limit:
+            # What the runs use leaves room for it, whichever other raise waits: only the first holds.
+            if ours[0] == 0 and self.room({**state, "raises": []}, limit) >= size:
                 return state, True
             return state, [entry["command"] for entry in raises[: ours[0]]] or ["the runs that hold the budget"]
 
         return self.update(change)
+
+    def held_count(self):
+        """How many runs hold memory now."""
+        return self.update(lambda state: (state, len(state["held"])))
 
     def release(self, pid, start):
         """Takes this run or rustc out, whether it holds memory or waits for it."""
@@ -327,10 +393,43 @@ def wait_for(ask, sleep=time.sleep):
     return answer
 
 
-def reserve(ledger, pid, start, command, limit, size, light=False, raise_bytes=0, sleep=time.sleep):
+def reserve(ledger, pid, start, command, limit, size, light=False, raise_bytes=0, sleep=time.sleep,
+            prepare=lambda fresh: None):
     """Waits until this run is first in the queue and `size` admits it beside the other builds' reservations, takes
     them, and returns its (bytes, share)."""
-    return wait_for(lambda: ledger.admit(pid, start, command, limit, size, light, raise_bytes), sleep)
+    return wait_for(lambda: ledger.admit(pid, start, command, limit, size, light, raise_bytes, prepare), sleep)
+
+
+def jobserver_path():
+    """The machine's job fifo: GNU make's jobserver, which every run's cargo and rustc take their threads from, so the
+    cores are shared live by all builds, whatever their count and when each started."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    return Path(runtime) / "chatkord-jobs.fifo" if runtime else Path(f"/tmp/chatkord-jobs-{os.getuid()}.fifo")
+
+
+def open_jobserver(path, tokens, fresh):
+    """Opens the job fifo for as long as this process lives, which keeps its tokens: made anew with `tokens` when
+    `fresh` (no run holds the old, so a token lost with a killed run is lost no longer), else as the runs hold it.
+    Called under the ledger's lock. Returns the descriptor to keep open."""
+    if fresh:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        os.mkfifo(path, 0o600)
+    # Read and write, so opening never waits for a peer; never blocking, so a full fifo is not waited on.
+    descriptor = os.open(path, os.O_RDWR | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+    if fresh:
+        os.write(descriptor, b"+" * tokens)
+    return descriptor
+
+
+def jobserver_env(path, environ):
+    """The variable that points cargo and rustc at the job fifo; none when the person's environment already has a
+    jobserver (a build run from `make -j`), whose tokens it then shares."""
+    if "--jobserver-auth=" in environ.get("MAKEFLAGS", "") + environ.get("CARGO_MAKEFLAGS", ""):
+        return {}
+    return {"MAKEFLAGS": f"{environ.get('MAKEFLAGS', '')} -j --jobserver-auth=fifo:{path}"}
 
 
 def heavy_plan(platform, crate, heavy, cap):
@@ -360,8 +459,8 @@ def sizer(limit, cores, heavy, cap=None):
     if cap is not None:
         limit, heavy = min(limit, cap), BUILD_JOB_PEAK
 
-    def size(free):
-        share = share_of(min(free, limit), limit, heavy)
+    def size(free, others=0):
+        share = share_of(min(free, limit), limit, heavy, others)
         return None if share is None else (reservation(share, cores, heavy), share)
 
     return size
@@ -380,13 +479,26 @@ def run_cap(value, total):
     return chosen
 
 
-def total_memory():
-    """This machine's physical memory in bytes."""
+def script_cap(cmd, environ):
+    """The CHATKORD_RUN_GB value of a run of `cmd`: the person's, else its LIGHT_SCRIPTS entry when `cmd` runs one of
+    those by name (`bash NAME ...`, as guarded.sh starts it), else None."""
+    if environ.get("CHATKORD_RUN_GB"):
+        return environ["CHATKORD_RUN_GB"]
+    if len(cmd) > 1 and Path(cmd[0]).stem in ("bash", "sh") and Path(cmd[1]).name in LIGHT_SCRIPTS:
+        return str(LIGHT_SCRIPTS[Path(cmd[1]).name])
+    return None
+
+
+def memory_status():
+    """This machine's (physical memory, memory available without swapping) in bytes."""
     if sys.platform.startswith("linux"):
+        fields = {}
         for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
-            if line.startswith("MemTotal:"):
-                return int(line.split()[1]) * 1024
-        raise SystemExit("FAIL: /proc/meminfo has no MemTotal")
+            name, _, rest = line.partition(":")
+            fields[name] = int(rest.split()[0]) * 1024
+        if "MemTotal" not in fields or "MemAvailable" not in fields:
+            raise SystemExit("FAIL: /proc/meminfo has no MemTotal or MemAvailable")
+        return fields["MemTotal"], fields["MemAvailable"]
     if sys.platform == "win32":
         import ctypes
 
@@ -407,20 +519,51 @@ def total_memory():
         status.dwLength = ctypes.sizeof(status)
         if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
             raise SystemExit("FAIL: Windows did not say how much memory this machine has")
-        return status.ullTotalPhys
+        return status.ullTotalPhys, status.ullAvailPhys
     raise SystemExit("FAIL: the build budget knows Linux and Windows only")
 
 
-def lock_path():
-    """The file whose lock is held while a build reads or changes the ledger."""
+def script_free(cmd, environ):
+    """Whether `cmd` runs one of FREE_SCRIPTS by name, with no CHATKORD_RUN_GB of its own set above its table's cap."""
+    return (len(cmd) > 1 and Path(cmd[0]).stem in ("bash", "sh") and Path(cmd[1]).name in FREE_SCRIPTS
+            and not environ.get("CHATKORD_RUN_GB"))
+
+
+def total_memory():
+    """This machine's physical memory in bytes."""
+    return memory_status()[0]
+
+
+def memory_available():
+    """The bytes this machine has free without swapping, which counts the page cache a build gives back."""
+    return memory_status()[1]
+
+
+def scope_use(pid, start):
+    """What the scope of the run `pid` started at `start` holds now, or None when it cannot be read (not Linux, no
+    scope yet, gone)."""
+    if not sys.platform.startswith("linux"):
+        return None
+    uid = os.getuid()
+    folder = Path(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/chatkord-build-{pid}-{start}.scope")
+    try:
+        return int((folder / "memory.current").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def lock_path(version=LEDGER_VERSION):
+    """The file whose lock is held while a build reads or changes the ledger of `version`: a version before the first
+    named one has the one name every such copy of this script used."""
+    named = version >= FIRST_NAMED_VERSION
     if sys.platform == "win32":
         folder = Path(os.environ["LOCALAPPDATA"]) / "chatkord"
         folder.mkdir(parents=True, exist_ok=True)
-        return folder / "build.lock"
+        return folder / (f"build-v{version}.lock" if named else "build.lock")
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     if runtime:
-        return Path(runtime) / "chatkord-build.lock"
-    return Path(f"/tmp/chatkord-build-{os.getuid()}.lock")
+        return Path(runtime) / (f"chatkord-build-v{version}.lock" if named else "chatkord-build.lock")
+    return Path(f"/tmp/chatkord-build-{os.getuid()}" + (f"-v{version}" if named else "") + ".lock")
 
 
 def stopped_sentence(limit):
@@ -444,7 +587,8 @@ def set_jobs(limit, cores, heavy):
 
 
 # Cargo commands that start no compiler: they need no reservation, so they never queue behind a build.
-NO_COMPILE = frozenset({"metadata", "tree", "fetch", "fmt", "locate-project", "pkgid", "deny", "search", "version"})
+NO_COMPILE = frozenset({"metadata", "tree", "fetch", "fmt", "locate-project", "pkgid", "deny", "search", "version", "clean",
+                        "update", "generate-lockfile", "verify-project", "help"})
 
 
 def compiles(cmd):
@@ -478,7 +622,7 @@ def run(cmd):
         run_direct(cmd)
     try:
         total = budget(total_memory(), os.environ.get("CHATKORD_BUDGET_GB"))
-        cap = run_cap(os.environ.get("CHATKORD_RUN_GB"), total)
+        cap = run_cap(script_cap(cmd, os.environ), total)
         if cap is not None:
             heavy = BUILD_JOB_PEAK
     except ValueError as error:
@@ -493,15 +637,27 @@ def run(cmd):
         # A wrapper stopped by a signal still stops its build and gives its memory back.
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(number, lambda number, frame: sys.exit(128 + number))
-    ledger = Ledger(ledger_path(), lock_path())
+    ledger = Ledger(ledger_path(), lock_path(), avail=memory_available, use=scope_use)
     unit = f"chatkord-build-{pid}-{start}"
     child = None
+    free_run = script_free(cmd, os.environ)
     try:
-        need, share = reserve(ledger, pid, start, " ".join(sys.argv[1:]), total, sizer(total, cores, heavy, cap),
-                              light=cap is not None, raise_bytes=raise_bytes)
+        kept = []
+        # Windows has no fifo: its runs divide the cores by their count when they start.
+        prepare = (lambda fresh: kept.append(open_jobserver(jobserver_path(), cores - 1, fresh))) \
+            if sys.platform != "win32" else (lambda fresh: None)
+        if free_run:
+            need = share = cap
+        else:
+            need, share = reserve(ledger, pid, start, " ".join(sys.argv[1:]), total, sizer(total, cores, heavy, cap),
+                                  light=cap is not None, raise_bytes=raise_bytes, prepare=prepare)
         os.environ["CHATKORD_BUDGET"] = str(need)
+        if kept:
+            os.environ.update(jobserver_env(jobserver_path(), os.environ))
         os.environ.update(wrapper_env(crate, unit, raise_bytes, os.environ))
-        set_jobs(share, cores, heavy)
+        threads = fair_cores(cores, 1 if free_run else ledger.held_count())
+        set_jobs(share, cores if kept or free_run else threads, heavy)
+        os.environ.update(thread_env(threads, os.environ))
         if sys.platform == "win32":
             code = run_in_job(cmd, need)
         else:
@@ -524,7 +680,8 @@ def run(cmd):
             # The scope may not exist yet.
             child.terminate()
             child.wait()
-        ledger.release(pid, start)
+        if not free_run:
+            ledger.release(pid, start)
     sys.exit(code)
 
 
@@ -554,7 +711,6 @@ def die_with(parent):
 def run_heavy(cmd):
     """Runs `cmd`, a rustc of the heaviest crate, once its run's raise is held: the ledger first, then the scope's
     cap; both go back when it ends, the cap first, so the cap never stands above what the ledger holds."""
-    base = int(os.environ["CHATKORD_BUDGET"])
     size = int(os.environ["CHATKORD_BUDGET_RAISE"])
     unit = os.environ["CHATKORD_BUDGET_UNIT"]
     pid = os.getpid()
@@ -563,9 +719,10 @@ def run_heavy(cmd):
         raise SystemExit("FAIL: this rustc cannot tell its own start time, which its raise is known by")
     for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, lambda number, frame: sys.exit(128 + number))
-    ledger = Ledger(ledger_path(), lock_path())
+    ledger = Ledger(ledger_path(), lock_path(), avail=memory_available, use=scope_use)
     total = budget(total_memory(), os.environ.get("CHATKORD_BUDGET_GB"))
     raised = False
+    base = int(os.environ["CHATKORD_BUDGET"])
     try:
         wait_for(lambda: ledger.ask_raise(pid, start, f"rustc {os.environ['CHATKORD_HEAVIEST_CRATE']}", size, total))
         raised = set_cap(unit, base + size)
@@ -712,10 +869,10 @@ def self_test():
         if got != expected:
             wrong.append(f"jobs({limit}, {cores}, {peak}, {heavy}) = {got}, expected {expected}")
     for free, limit, heavy, expected in (
-        (24 * GIB, 24 * GIB, 2 * GIB, 20 * GIB),
-        (24 * GIB, 24 * GIB, 13 * GIB, 15 * GIB),
-        (int(16.7 * GIB), 23 * GIB, 9 * GIB, 12 * GIB),
-        (10 * GIB, 24 * GIB, 2 * GIB, 6 * GIB),
+        (24 * GIB, 24 * GIB, 2 * GIB, 22 * GIB - BUILD_JOB_PEAK),
+        (24 * GIB, 24 * GIB, 13 * GIB, 13 * GIB + BUILD_JOB_PEAK),
+        (int(16.7 * GIB), 23 * GIB, 9 * GIB, 14 * GIB - BUILD_JOB_PEAK),
+        (10 * GIB, 24 * GIB, 2 * GIB, 8 * GIB - BUILD_JOB_PEAK),
         (6 * GIB, 24 * GIB, 2 * GIB, 6 * GIB),
         (3 * GIB, 24 * GIB, 2 * GIB, None),
         (8 * GIB, 8 * GIB, 9 * GIB, 8 * GIB),
@@ -725,9 +882,9 @@ def self_test():
             wrong.append(f"share_of({free}, {limit}, {heavy}) = {got}, expected {expected}")
     for share, cores, heavy, expected in (
         (12 * GIB, 12, 9 * GIB, 12 * GIB),
-        (24 * GIB, 12, 9 * GIB, (9 + 2 * 7) * GIB),
-        (60 * GIB, 12, 9 * GIB, (9 + 2 * 11) * GIB),
-        (60 * GIB, 4, 9 * GIB, (9 + 2 * 3) * GIB),
+        (24 * GIB, 12, 9 * GIB, 9 * GIB + 11 * BUILD_JOB_PEAK),
+        (60 * GIB, 12, 9 * GIB, 9 * GIB + 11 * BUILD_JOB_PEAK),
+        (60 * GIB, 4, 9 * GIB, 9 * GIB + 3 * BUILD_JOB_PEAK),
         (8 * GIB, 12, 9 * GIB, 8 * GIB),
     ):
         got = reservation(share, cores, heavy)
@@ -757,6 +914,7 @@ def self_test():
         (["cargo", "metadata", "--offline"], False),
         (["/usr/bin/cargo", "+nightly", "fmt"], False),
         (["cargo", "--locked", "tree"], False),
+        (["cargo", "clean", "-p", "ui-slint"], False),
         (["cargo", "build", "-p", "ui"], True),
         (["cargo", "nextest", "run"], True),
         (["bash", "metadata"], True),
@@ -766,6 +924,11 @@ def self_test():
             wrong.append(f"compiles({cmd}) = {compiles(cmd)}, expected {expected}")
     wrong.extend(self_test_ledger())
     wrong.extend(self_test_raise())
+    wrong.extend(self_test_fair())
+    wrong.extend(self_test_cores())
+    wrong.extend(self_test_jobserver())
+    wrong.extend(self_test_free())
+    wrong.extend(self_test_threads())
     return wrong
 
 
@@ -774,7 +937,7 @@ def self_test_raise():
     asking, the second given the room once the first ends while the ledger never holds past the budget."""
     wrong = []
     for platform, crate, cap, expected in (
-        ("linux", "ui_slint", None, (2 * GIB, 7 * GIB)),
+        ("linux", "ui_slint", None, (BUILD_JOB_PEAK, 9 * GIB - BUILD_JOB_PEAK)),
         ("win32", "ui_slint", None, (9 * GIB, 0)),
         ("linux", None, None, (9 * GIB, 0)),
         ("linux", "ui_slint", 4 * GIB, (9 * GIB, 0)),
@@ -800,7 +963,7 @@ def self_test_raise():
             if got != expected:
                 wrong.append(f"rustc.sh {args} ran {got!r}, expected {expected!r}")
     limit = 24 * GIB
-    eight = lambda free: (8 * GIB, 8 * GIB) if free >= 4 * GIB else None
+    eight = lambda free, others=0: (8 * GIB, 8 * GIB) if free >= 4 * GIB else None
     with tempfile.TemporaryDirectory() as folder:
         living = {(1, "a"), (2, "b"), (3, "c"), (11, "x"), (12, "y"), (13, "z")}
         ledger = Ledger(Path(folder) / "r.ledger", Path(folder) / "r.lock",
@@ -810,12 +973,10 @@ def self_test_raise():
         admit = lambda pid, start, name, **extra: ledger.admit(pid, start, name, limit, eight, **extra)
         ask = lambda pid, start, name: ledger.ask_raise(pid, start, name, 7 * GIB, limit)
         steps = (
-            ("a run is admitted beside room for its raise", lambda: admit(1, "a", "A", raise_bytes=7 * GIB),
-             (8 * GIB, 8 * GIB)),
-            ("a second fits beside it and that room", lambda: admit(2, "b", "B", raise_bytes=7 * GIB),
-             (8 * GIB, 8 * GIB)),
-            ("a third would take the raise's room", lambda: admit(3, "c", "C", light=True), ["A", "B"]),
+            ("a run is admitted", lambda: admit(1, "a", "A", raise_bytes=7 * GIB), (8 * GIB, 8 * GIB)),
+            ("a second fits beside it", lambda: admit(2, "b", "B", raise_bytes=7 * GIB), (8 * GIB, 8 * GIB)),
             ("the first run's rustc is raised", lambda: ask(11, "x", "A's"), True),
+            ("a third waits while the raise holds the rest", lambda: admit(3, "c", "C"), ["A", "B"]),
             ("the second run's rustc waits", lambda: ask(12, "y", "B's"), ["A's"]),
             ("the first run's second rustc waits behind it", lambda: ask(13, "z", "A's again"), ["A's", "B's"]),
         )
@@ -831,11 +992,175 @@ def self_test_raise():
         ledger.release(13, "z")
         ledger.release(1, "a")
         ledger.release(2, "b")
-        ledger.path.write_text('{"held": [{"pid": 3, "start": "c", "command": "old", "bytes": 5}], "waiting": []}',
-                               encoding="utf-8")
-        held = state()["held"]
-        if held != [{"pid": 3, "start": "c", "command": "old", "bytes": 5, "raise": 0}]:
-            wrong.append(f"raise: an earlier ledger's run was read as {held}")
+    return wrong
+
+
+def self_test_jobserver():
+    """Checks the machine's job fifo: its tokens live as long as a run holds it, a lone run starts it anew."""
+    wrong = []
+
+    def tokens(path):
+        reader = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        count = 0
+        try:
+            while os.read(reader, 1):
+                count += 1
+        except BlockingIOError:
+            pass
+        finally:
+            os.close(reader)
+        return count
+
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "jobs.fifo"
+        first = open_jobserver(path, 11, True)
+        second = open_jobserver(path, 11, False)
+        os.close(first)
+        # The first run ended with its descriptor: the second's keeps the tokens.
+        if tokens(path) != 11:
+            wrong.append("jobserver: the tokens did not outlive the run that made them")
+        os.write(second, b"+" * 11)
+        os.close(second)
+        # No run holds it now; a token a killed run never gave back is not counted in the next one's.
+        again = open_jobserver(path, 11, True)
+        if tokens(path) != 11:
+            wrong.append("jobserver: a run alone did not start the fifo anew with its tokens")
+        os.close(again)
+    for environ, expected in (
+        ({}, {"MAKEFLAGS": " -j --jobserver-auth=fifo:/j"}),
+        ({"MAKEFLAGS": "-k"}, {"MAKEFLAGS": "-k -j --jobserver-auth=fifo:/j"}),
+        ({"MAKEFLAGS": " -j --jobserver-auth=3,4"}, {}),
+        ({"CARGO_MAKEFLAGS": "--jobserver-auth=fifo:/x"}, {}),
+    ):
+        if jobserver_env("/j", environ) != expected:
+            wrong.append(f"jobserver_env({environ}) = {jobserver_env('/j', environ)}, expected {expected}")
+    calls = []
+    with tempfile.TemporaryDirectory() as folder:
+        ledger = Ledger(Path(folder) / "j.ledger", Path(folder) / "j.lock", lambda pid, start: True)
+        one = lambda free, others=0: (10 * GIB, 10 * GIB) if free >= 10 * GIB else None
+        ledger.admit(1, "1", "A", 24 * GIB, one, prepare=calls.append)
+        ledger.admit(2, "2", "B", 24 * GIB, one, prepare=calls.append)
+        ledger.admit(3, "3", "C", 24 * GIB, one, prepare=calls.append)
+        if calls != [True, False]:
+            wrong.append(f"jobserver: prepare got {calls}, expected the first run fresh, the second not, the waiting third none")
+    if LIGHT_SCRIPTS["test-image.sh"] * GIB < 2 * BUILD_JOB_PEAK:
+        wrong.append("a container build's cap holds less than a job beside its heaviest")
+    return wrong
+
+
+def self_test_free():
+    """Checks which scripts take no place in the ledger."""
+    wrong = []
+    for cmd, environ, expected in (
+        (["bash", "/t/tools/gate/deny.sh"], {}, True),
+        (["bash", "deny.sh"], {"CHATKORD_RUN_GB": "3"}, False),
+        (["bash", "scripts/test-image.sh"], {}, False),
+        (["bash", "scripts/gate/codegen.sh"], {}, False),
+        (["cargo", "deny.sh"], {}, False),
+        (["bash"], {}, False),
+    ):
+        if script_free(cmd, environ) != expected:
+            wrong.append(f"script_free({cmd}, {environ}) = {script_free(cmd, environ)}, expected {expected}")
+    for name in FREE_SCRIPTS:
+        if name not in LIGHT_SCRIPTS:
+            wrong.append(f"{name} takes no ledger place and has no cap")
+    return wrong
+
+
+def self_test_threads():
+    """Checks the thread variables a run sets from its core share."""
+    wrong = []
+    for environ, expected in (
+        ({}, {"NEXTEST_TEST_THREADS": "4", "RAYON_NUM_THREADS": "4"}),
+        ({"NEXTEST_TEST_THREADS": "2"}, {"RAYON_NUM_THREADS": "4"}),
+        ({"NEXTEST_TEST_THREADS": "2", "RAYON_NUM_THREADS": "1"}, {}),
+    ):
+        if thread_env(4, environ) != expected:
+            wrong.append(f"thread_env(4, {environ}) = {thread_env(4, environ)}, expected {expected}")
+    return wrong
+
+
+def self_test_cores():
+    """Checks that runs side by side share the cores."""
+    wrong = []
+    for cores, runs, expected in ((12, 1, 12), (12, 2, 6), (12, 3, 4), (12, 4, 3), (12, 7, 2), (12, 0, 12), (1, 3, 1)):
+        if fair_cores(cores, runs) != expected:
+            wrong.append(f"fair_cores({cores}, {runs}) = {fair_cores(cores, runs)}, expected {expected}")
+    with tempfile.TemporaryDirectory() as folder:
+        ledger = Ledger(Path(folder) / "c.ledger", Path(folder) / "c.lock", lambda pid, start: True)
+        for pid in (1, 2, 3):
+            ledger.admit(pid, str(pid), f"R{pid}", 24 * GIB, lambda free, others=0: (2 * GIB, 2 * GIB))
+        # Four runs of 12 cores: the jobs of each follow its share of the cores, not the 12 of the machine.
+        if ledger.held_count() != 3 or jobs(24 * GIB, fair_cores(12, 4), BUILD_JOB_PEAK) != 3:
+            wrong.append("cores: three held and a fourth did not size its jobs on a quarter of the cores")
+    return wrong
+
+
+def self_test_fair():
+    """Checks the fair share, the light scripts and the room a light run leaves."""
+    wrong = []
+    limit = 24 * GIB
+    for free, others, expected in (
+        (10 * GIB, 0, 8 * GIB - BUILD_JOB_PEAK),
+        (10 * GIB, 3, 6 * GIB),
+        (20 * GIB, 3, 6 * GIB),
+        (20 * GIB, 1, 12 * GIB),
+        (5 * GIB, 1, 5 * GIB),
+        (3 * GIB, 3, None),
+    ):
+        if share_of(free, limit, 2 * GIB, others) != expected:
+            wrong.append(f"share_of({free}, {limit}, {2 * GIB}, {others}) = {share_of(free, limit, 2 * GIB, others)}")
+    # Five runs queued on a machine of 24 GiB: each takes its share, together never more than the limit.
+    size = sizer(limit, 12, 2 * GIB)
+    held = 0
+    for index in range(5):
+        got = size(limit - held, index)
+        if got is None:
+            continue
+        held += got[0]
+        if got[0] > limit // (index + 1) and index:
+            wrong.append(f"run {index} took {got[0]}, above its fair share")
+    if held > limit:
+        wrong.append(f"the reservations add to {held}, above {limit}")
+    for cmd, environ, expected in (
+        (["bash", "/t/tools/gate/deny.sh"], {}, "2"),
+        (["bash", "scripts/test-image.sh", "x"], {}, "4"),
+        (["bash", "deny.sh"], {"CHATKORD_RUN_GB": "3"}, "3"),
+        (["bash", "scripts/gate/gate.sh"], {}, None),
+        (["cargo", "deny.sh"], {}, None),
+        (["bash"], {}, None),
+    ):
+        if script_cap(cmd, environ) != expected:
+            wrong.append(f"script_cap({cmd}, {environ}) = {script_cap(cmd, environ)}, expected {expected}")
+    for name, gb in LIGHT_SCRIPTS.items():
+        try:
+            run_cap(str(gb), limit)
+        except ValueError:
+            wrong.append(f"LIGHT_SCRIPTS {name} is no cap")
+    with tempfile.TemporaryDirectory() as folder:
+        # Two runs reserved 8 GiB each and use 1 each: a third is admitted beside them, as it was not when it counted
+        # their reservations; and one of 2 GiB of a script that compiles nothing is admitted at once beside a raise.
+        now = [1000.0]
+        ledger = Ledger(Path(folder) / "f.ledger", Path(folder) / "f.lock", lambda pid, start: True,
+                        use=lambda pid, start: GIB, clock=lambda: now[0])
+        big = lambda free, others=0: (8 * GIB, 8 * GIB)
+        for pid in (1, 2):
+            ledger.admit(pid, str(pid), f"R{pid}", limit, big)
+        three = lambda free, others=0: (9 * GIB, 9 * GIB) if free >= 9 * GIB else None
+        if ledger.admit(3, "3", "young", limit, three) == (9 * GIB, 9 * GIB):
+            wrong.append("real use: a run was admitted beside runs that had not shown their use")
+        now[0] += RAMP_SECONDS + 1
+        if ledger.admit(3, "3", "old", limit, three) != (9 * GIB, 9 * GIB):
+            wrong.append("real use: a run waited beside runs that use 1 GiB of the 8 they reserved")
+        # The machine's own memory bounds it too: with 4 GiB free less the margin, a run of 2 waits.
+        low = Ledger(Path(folder) / "g.ledger", Path(folder) / "g.lock", lambda pid, start: True,
+                     avail=lambda: SAFETY_MARGIN + GIB)
+        two = lambda free, others=0: (2 * GIB, 2 * GIB) if free >= 2 * GIB else None
+        if low.admit(5, "5", "low", limit, two) == (2 * GIB, 2 * GIB):
+            wrong.append("real use: a run was admitted into memory the machine did not have free")
+        if Ledger(Path(folder) / "h.ledger", Path(folder) / "h.lock", lambda pid, start: True,
+                  avail=lambda: SAFETY_MARGIN + 3 * GIB).admit(6, "6", "ok", limit, two) != (2 * GIB, 2 * GIB):
+            wrong.append("real use: a run waited with the memory free")
     return wrong
 
 
@@ -854,7 +1179,7 @@ def self_test_ledger():
     ):
         if stat_start(stat) != expected:
             wrong.append(f"stat_start({stat!r}) = {stat_start(stat)}, expected {expected}")
-    ten = lambda free: (10 * GIB, 10 * GIB) if free >= 10 * GIB else None
+    ten = lambda free, others=0: (10 * GIB, 10 * GIB) if free >= 10 * GIB else None
     with tempfile.TemporaryDirectory() as folder:
         living = {(1, "a"), (2, "b"), (3, "c"), (4, "d")}
         ledger = Ledger(Path(folder) / "t.ledger", Path(folder) / "t.lock",
@@ -870,7 +1195,7 @@ def self_test_ledger():
             if step() != expected:
                 wrong.append(f"ledger: {name}")
         # A light run (a capped script's, short) goes past heavier runs waiting when it fits beside those that hold.
-        if ledger.admit(5, "e", "light", 24 * GIB, lambda free: (2 * GIB, 2 * GIB), light=True) != (2 * GIB, 2 * GIB):
+        if ledger.admit(5, "e", "light", 24 * GIB, lambda free, others=0: (2 * GIB, 2 * GIB), light=True) != (2 * GIB, 2 * GIB):
             wrong.append("ledger: a light run that fits waited behind heavier ones")
         ledger.release(5, "e")
         living.discard((1, "a"))

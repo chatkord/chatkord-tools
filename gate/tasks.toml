@@ -1,0 +1,51 @@
+# The tasks every Chatkord repository runs, owned here once: a repository's mise.toml sets `[vars] tools`, this
+# repository's path from its root ("tools", or "." here), and includes this file before its own tasks file, which
+# names its `gate:fast` and `gate` and holds only stages of its own. Each task is one bash script (Git Bash on
+# Windows), so the same line runs under sh and cmd.
+
+[hooks]
+description = "Install the git hooks lefthook.yml names"
+run = "bash {{vars.tools}}/gate/install-hooks.sh"
+
+# The toolchain and components rust-toolchain.toml names, installed once before the stages that call cargo fan out:
+# on a machine without them each stage's first cargo would install them at the same time, and the installs collide.
+# With them present it is a check that needs no network.
+["gate:toolchain"]
+run = "rustup toolchain install --no-self-update"
+
+# Every submodule is its pinned commit, unchanged: the stages after it run their scripts and build their crates.
+["gate:pinned"]
+run = "bash {{vars.tools}}/gate/pinned.sh"
+
+# The hooks lefthook.yml names are installed and executable, put back by [hooks] when they are not.
+["gate:hooks"]
+depends = ["gate:pinned"]
+run = "bash {{vars.tools}}/gate/hooks.sh"
+
+["gate:privacy"]
+depends = ["gate:pinned"]
+run = "bash {{vars.tools}}/gate/privacy.sh"
+
+["gate:fmt"]
+depends = ["gate:pinned", "gate:toolchain"]
+run = "bash {{vars.tools}}/gate/fmt.sh"
+
+["gate:links"]
+depends = ["gate:pinned"]
+run = "bash {{vars.tools}}/gate/links.sh"
+
+["gate:lints"]
+depends = ["gate:pinned"]
+run = "bash {{vars.tools}}/gate/lints.sh"
+
+# `[vars] deny_prepare`, when a repository sets it, is its script that makes a lock cargo-deny reads.
+["gate:deny"]
+depends = ["gate:pinned", "gate:toolchain"]
+run = "bash {{vars.tools}}/gate/deny.sh {{vars.deny_prepare | default(value='')}}"
+
+# Not a stage: any command under the build's memory budget, run where the person stands: e.g.
+# in client/, `mise run guarded -- cargo build -p ui`.
+[guarded]
+description = "Run a command under the build's memory budget, one build at a time"
+dir = "{{cwd}}"
+run = 'bash "{{config_root}}/{{vars.tools}}/cargo/run.sh"'

@@ -7,7 +7,7 @@ record of a gate pass, the checks the git hooks run, and the lint table and Rust
 |---|---|
 | `privacy/` | The privacy guard (`run.sh` launches it, `guard.py` holds its rules) and the shapes in `.gitleaks.toml` |
 | `cargo/` | The build budget: `budget.py`, `run.sh` and `guarded.sh` run a command under it, `rustc.sh` is cargo's wrapper |
-| `gate/` | Stages that run over any tree (hooks, formatting, links, lints, cargo-deny), the record of a pass (`record.py`, `pushed.sh`) and the checks' self-tests (`rules.sh`) |
+| `gate/` | The shared tasks (`tasks.toml`) and the stages they run over any tree (the pins, hooks, formatting, links, lints, cargo-deny), the record of a pass (`record.py`, `pushed.sh`) and the checks' self-tests (`rules.sh`) |
 | `hooks/` | The commit-message hook and the agents' edit hook |
 | `find-python.sh`, `check_commit_msg.py` | The Python floor every script sources, and the commit subject's rule |
 | `Cargo.toml`, `clippy.toml`, `rustfmt.toml`, `rust-toolchain.toml` | The lint table (`[workspace.lints]`, no packages), the base clippy settings, the formatting and the Rust toolchain |
@@ -20,9 +20,18 @@ repository moves its pin when it adopts the change, and a lint table or toolchai
 copies in the same commit (its `gate:lints` refuses otherwise). Its `develop` may pin this one's `develop`; its `main`
 pins a commit on this one's `main`, which passed the full gate.
 
+Each repository keeps its own pin and initialises each submodule by its path, never recursively
+(`git submodule update --init -- protocol tools`, CI's `submodules: true`): an app never checks out or reads the
+protocol's own `tools/`, so the protocol and each app move their pins of this repository independently.
+
 A repository runs the scripts as `tools/...` from its own root: they work on the tree they are started in and find
 their own files beside themselves. `cargo/budget.py` reads what a tree needs beyond its defaults from that tree's
 `scripts/gate/budget.toml`, and `gate/record.py` what a gate cannot run from its `scripts/gate/cannot-run.toml`.
+
+The tasks every repository runs are `gate/tasks.toml`'s, written once here: a repository's `mise.toml` sets
+`[vars] tools = "tools"` (and `deny_prepare`, a script that makes a lock cargo-deny reads, where it has one) and
+includes `tools/gate/tasks.toml` before its own tasks file, which names its `gate:fast` and `gate` and holds only stages
+of its own. `gate:pinned` checks every submodule `.gitmodules` names is its pinned commit, unchanged.
 
 ## The gate
 
