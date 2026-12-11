@@ -7,9 +7,10 @@ record of a gate pass, the checks the git hooks run, and the lint table and Rust
 |---|---|
 | `privacy/` | The privacy guard (`run.sh` launches it, `guard.py` holds its rules) and the shapes in `.gitleaks.toml` |
 | `cargo/` | The build budget: `budget.py`, `run.sh` and `guarded.sh` run a command under it, `rustc.sh` is cargo's wrapper |
-| `gate/` | The shared tasks (`tasks.toml`) and the stages they run over any tree (the pins, hooks, formatting, links, lints, cargo-deny), the record of a pass (`record.py`, `pushed.sh`), the weekly watch of a Dockerfile's base-image digests (`images.py FILE...`) and the checks' self-tests (`rules.sh`) |
+| `gate/` | The shared tasks (`tasks.toml`) and the stages they run over any tree (the pins, hooks, formatting, links, lints, cargo-deny), the record of a pass (`record.py`, `pushed.sh`), the weekly watch of `pins.toml` (`watch.py`: a moved image digest, a later action or mise) and the checks' self-tests (`rules.sh`) |
 | `hooks/` | The commit-message hook and the agents' edit hook |
-| `find-python.sh`, `check_commit_msg.py` | The Python floor every script sources, and the commit subject's rule |
+| `find-python.sh`, `check_commit_msg.py`, `stamp.sh` | The Python floor every script sources, the commit subject's rule, and a recipe's one digest (each file's name and bytes, then its words) every build stamp and builder image is named by |
+| `pins.toml` | Every pin of every repository, once (`gate/pins.py` holds each consumer to it) |
 | `Cargo.toml`, `clippy.toml`, `rustfmt.toml`, `rust-toolchain.toml` | The lint table (`[workspace.lints]`, no packages), the base clippy settings, the formatting and the Rust toolchain |
 
 ## How a repository takes it
@@ -38,7 +39,7 @@ of its own. `gate:pinned` checks every submodule `.gitmodules` names is its pinn
 `mise install` installs every tool at the version `mise.toml` pins, and `mise run hooks` installs the git hooks.
 
 - `mise run gate:fast` before every commit: the hooks, the privacy guard on this tree, links, the lint table, and the
-  self-tests of the budget, the record, the lints, the clippy settings, the base-image watch, the cited headings and
+  self-tests of the budget, the record, the lints, the clippy settings, the pins' watch, the cited headings and
   the commit message rule, and the tooling as code (`gate/tooling.sh`: shellcheck over the shell scripts, actionlint
   and zizmor over the workflows, `gate/pins.py` for every pin named as `pins.toml` says). It builds nothing.
 - `mise run gate` on demand, and before anything reaches `main`: the fast checks, then a pass on a clean tree
@@ -68,8 +69,9 @@ matched text.
 - `inline-allow`: a line that carries gitleaks' own allow marker is refused wherever it is, since it would skip every
   shape and term. `CHANGELOG.md` is read with every link's target blanked (release-please writes the repository's own
   URL there), its words in full.
-- `privacy/run.sh --range A..B` reads every commit's message and file names in the range, the deleted and renamed ones
-  too; CI runs it on each pull request, in the job that holds the private terms.
+- `privacy/run.sh --range A..B` reads every commit's message, file names (the deleted and renamed ones too) and what it
+  writes into each file, a line a later commit took away included; CI runs it on each pull request, in the job that
+  holds the private terms. `--pushed`, the pre-push hook's (`gate/pushed.sh`), reads every commit a push sends.
 - A private term that is not a valid pattern stops the run, named by its number and never echoed.
 - The shapes are this repository's alone. A repository that runs the guard adds only allowances, each with its
   one-line reason: for the shapes in its `scripts/privacy/allow.gitleaks.toml` (top-level `[[allowlists]]`,

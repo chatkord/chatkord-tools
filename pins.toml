@@ -1,7 +1,8 @@
 # Every pin of every Chatkord repository, once: the commit an action is used at, the digest an image is pulled by, the
 # version a tool is installed at, the mise a builder image carries. A repository's workflows, Dockerfiles, scripts and
 # mise.toml name a pin only as this file says it (gate/pins.py checks every one and `write` makes them so), and the weekly
-# watcher reads the pins from here. A bump is an edit of this file, then `tools/gate/pins.py write` in each repository.
+# watcher (gate/watch.py) reads the pins from here alone. A bump is an edit of this file, then `tools/gate/pins.py write`
+# in each repository.
 
 # `actions` holds `owner/repo = "commit # release"`; a sub-action (`actions/cache/save`) takes its repository's.
 [actions]
@@ -20,8 +21,8 @@
 
 # An image as it is pulled: its reference and the digest that tag named when pinned.
 [images]
-rust = "docker.io/library/rust:1.100.0-trixie@sha256:e19840879045c951c905d0eaa9887f3439c62000e429963371b376bac8d38c31"
-debian = "docker.io/library/debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2"
+rust = "docker.io/library/rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2"
+debian = "docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
 trivy = "docker.io/aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb"
 
 # The mise a tree's `min_version` and a builder image's `MISE_VERSION` and `MISE_SHA256` name.

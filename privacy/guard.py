@@ -14,7 +14,8 @@ Every mode puts what it scans in a scratch tree at its own paths and scans that,
     guard.py                  every file git does not ignore (the gate)
     guard.py --staged         the index (pre-commit)
     guard.py --message FILE   a commit message (commit-msg)
-    guard.py --range A..B     every commit's message and file names in the range (a pull request's, in CI)
+    guard.py --range A..B     every commit's message, file names and contents in the range (a pull request's, in CI)
+    guard.py --pushed         every commit a push sends (git's pre-push lines on stdin)
     guard.py --hook           an agent's edit (JSON on stdin; exit 2 refuses it)
     guard.py --self-test      every rule still catches its shape, and clean text passes
 """
@@ -509,11 +510,11 @@ def run_message(message_file: str) -> int:
     return report(scan({"COMMIT_MSG": body.encode()}, terms))
 
 
-def range_files(span: str, root: Path = ROOT) -> dict[str, bytes | Path]:
-    """Every commit of `span` (`A..B`): its message, and the names of the files it changes, deletions and each side of a
-    rename included, which stay in the history whatever the tip holds."""
+def range_files(revs: list[str], root: Path = ROOT) -> dict[str, bytes | Path]:
+    """Every commit `git rev-list REVS` names: its message, and the names of the files it changes, deletions and each side
+    of a rename included, which stay in the history whatever the tip holds."""
     files: dict[str, bytes | Path] = {}
-    for commit in git("rev-list", span, root=root).decode().split():
+    for commit in range_commits(revs, root):
         short = commit[:12]
         files[f"commits/{short}/message"] = git("log", "-1", "--format=%B", commit, root=root)
         names = git("diff-tree", "--root", "-r", "--no-renames", "--name-only", "-z", "--no-commit-id", commit, root=root)
@@ -521,9 +522,56 @@ def range_files(span: str, root: Path = ROOT) -> dict[str, bytes | Path]:
     return files
 
 
+def range_commits(revs: list[str], root: Path = ROOT) -> list[str]:
+    return git("rev-list", *revs, root=root).decode().split()
+
+
+def commit_contents(commit: str, root: Path = ROOT) -> dict[str, bytes | Path]:
+    """What a commit puts in each file it adds or changes, at the file's own path, so its allowances hold; a submodule's
+    pin is its own repository's to read."""
+    changed = git("diff-tree", "--root", "-r", "--no-renames", "-z", "--no-commit-id", "--diff-filter=ACMRT", commit,
+                  root=root).decode(errors="replace").split("\0")
+    # Raw entries alternate `:<modes> <shas> <status>` and a path.
+    paths = [path for meta, path in zip(changed[0::2], changed[1::2]) if meta and not meta.split()[1].startswith("160000")]
+    return {path: git("show", f"{commit}:{path}", root=root) for path in paths}
+
+
+def scan_range(revs: list[str], terms: list[str] | None, root: Path = ROOT) -> list[Hit]:
+    """Every commit's message, file names and what it writes into each file. A file's hit is named `<commit>:<path>`;
+    a line a later commit took away is still in the history, so it is read."""
+    allow, _ = load_allowlist()
+    hits = scan(range_files(revs, root), terms)
+    for commit in range_commits(revs, root):
+        contents = commit_contents(commit, root)
+        if contents:
+            hits += [Hit(f"{commit[:12]}:{h.path}", h.line, h.rule, h.hint)
+                     for h in scan(contents, terms) if not allowed_by(allow, h)]
+    return hits
+
+
 def run_range(span: str) -> int:
+    return report(scan_range([span], terms_or_say()))
+
+
+ZERO = "0" * 40
+
+
+def pushed_revs(lines: list[str]) -> list[list[str]]:
+    """Git's pre-push lines (`<local ref> <local sha> <remote ref> <remote sha>`) as the commits each pushes: those past
+    the remote's tip, or for a new branch those no remote branch holds. A deletion pushes none."""
+    revs = []
+    for line in filter(str.strip, lines):
+        _, local, _, remote = line.split()
+        if set(local) == {"0"}:
+            continue
+        revs.append([local, "--not", "--remotes"] if set(remote) == {"0"} else [f"{remote}..{local}"])
+    return revs
+
+
+def run_pushed() -> int:
+    """The pre-push hook: every commit a push sends, as `--range` reads a pull request's."""
     terms = terms_or_say()
-    return report(scan(range_files(span), terms))
+    return report([hit for revs in pushed_revs(sys.stdin.read().splitlines()) for hit in scan_range(revs, terms)])
 
 
 def run_hook() -> int:
@@ -623,11 +671,24 @@ def self_test_rules() -> list[str]:
         removed = commit("fix: take it away")
         worded = commit(f"fix: about {term}")
         clean = commit("fix: nothing")
-        hits = {(h.path, h.rule) for h in scan(range_files(f"{base}..HEAD", repo), [term])}
+        (repo / "notes.md").write_text(f"a {term} line\n", encoding="utf-8")
+        git("add", ".", root=repo)
+        wrote = commit("docs: a note")
+        (repo / "notes.md").write_text("a clean line\n", encoding="utf-8")
+        git("add", ".", root=repo)
+        commit("docs: clean the note")
+        hits = {(h.path, h.rule) for h in scan_range([f"{base}..HEAD"], [term], repo)}
         want = {(f"commits/{named}/names", "private-term"), (f"commits/{worded}/message", "private-term"),
-                (f"commits/{removed}/names", "private-term")}
+                (f"commits/{removed}/names", "private-term"), (f"{wrote}:notes.md", "private-term")}
         if hits != want:
-            failures.append(f"a range's messages and file names are not each read: {sorted(hits ^ want)} (clean {clean})")
+            failures.append(f"a range's messages, file names and contents are not each read: {sorted(hits ^ want)} (clean {clean})")
+        tip = git("rev-parse", "HEAD", root=repo).decode().strip()
+        full = lambda short: git("rev-parse", short, root=repo).decode().strip()
+        pushed = pushed_revs([f"refs/heads/x {tip} refs/heads/x {full(clean)}", f"refs/heads/y {ZERO} refs/heads/y {tip}",
+                              f"refs/heads/z {tip} refs/heads/z {ZERO}"])
+        sent = [set(range_commits(revs, repo)) for revs in pushed]
+        if len(sent) != 2 or sent[0] != {tip, full(wrote)} or len(sent[1]) != 7:
+            failures.append("a push is not read as the commits it sends: past the remote's tip, or every one for a new branch")
     return failures
 
 
@@ -746,6 +807,7 @@ def main() -> int:
     mode.add_argument("--staged", action="store_true")
     mode.add_argument("--message", metavar="FILE")
     mode.add_argument("--range", metavar="A..B")
+    mode.add_argument("--pushed", action="store_true")
     mode.add_argument("--hook", action="store_true")
     mode.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
@@ -758,6 +820,8 @@ def main() -> int:
             return run_message(args.message)
         if args.range:
             return run_range(args.range)
+        if args.pushed:
+            return run_pushed()
         return run_tree(staged=args.staged)
     except GuardError as error:
         print(f"FAIL: {error}", file=sys.stderr)

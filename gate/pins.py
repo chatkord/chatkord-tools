@@ -116,18 +116,8 @@ def write(root, pins):
         path = Path(root) / name
         text = path.read_text(encoding="utf-8")
         for f in sorted(findings, key=lambda f: -f.start):
-            want = f.want
-            if "action" in f.what:
-                sha, _, release = want.partition(" # ")
-                want, end = sha + f" # {release}", f.end
-                old = text[f.start:f.end]
-                tail = re.match(r"[0-9a-f]{40}(?:[ \t]*#[ \t]*\S+)?", old)
-                end = f.start + (tail.end() if tail else len(old))
-                text = text[:f.start] + want + text[end:]
-            elif "image" in f.what:
-                text = text[:f.start] + want + text[f.end:]
-            else:
-                text = text[:f.start] + want + text[f.end:]
+            # An action's finding spans its commit and release comment, which the registry's value replaces whole.
+            text = text[:f.start] + f.want + text[f.end:]
         path.write_text(text, encoding="utf-8", newline="\n")
     return left
 
