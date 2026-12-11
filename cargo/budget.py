@@ -37,6 +37,11 @@ RESERVE_SHARE = 0.25
 BUILD_JOB_PEAK = int(1.25 * GIB)
 # What one clippy rustc peaks at.
 CHECK_JOB_PEAK = 1 * GIB
+# What one C++ compile of a dependency's own build (mediasoup's worker under ninja) peaks at, and the share of a run's
+# memory such a build may take beside the rustc jobs cargo runs meanwhile. Its tool counts the cores it sees, not the
+# jobs it was given, so the jobs are named in GATE_NATIVE_JOBS for the script that starts it.
+NATIVE_JOB_PEAK = 2 * GIB
+NATIVE_SHARE = 0.5
 # What the machine keeps free beyond the runs' own use when it admits another: the desktop's swell, a run's ramp.
 SAFETY_MARGIN = 3 * GIB
 # A run is taken at its claim until it has run this long, since its memory has not shown yet; after it, at what its
@@ -638,10 +643,11 @@ def set_jobs(limit, cores, heavy, threads=None, environ=None):
     the THREAD_VARIABLES they did not set; names the job counts in CHATKORD_BUDGET_JOBS."""
     environ = os.environ if environ is None else environ
     chosen = []
-    for name, peak in (("CARGO_BUILD_JOBS", BUILD_JOB_PEAK), ("GATE_BUILD_JOBS", BUILD_JOB_PEAK),
-                       ("GATE_CHECK_JOBS", CHECK_JOB_PEAK)):
+    for name, peak, room in (("CARGO_BUILD_JOBS", BUILD_JOB_PEAK, limit), ("GATE_BUILD_JOBS", BUILD_JOB_PEAK, limit),
+                             ("GATE_CHECK_JOBS", CHECK_JOB_PEAK, limit),
+                             ("GATE_NATIVE_JOBS", NATIVE_JOB_PEAK, int(limit * NATIVE_SHARE))):
         if not environ.get(name):
-            environ[name] = str(jobs(limit, cores, peak, heavy))
+            environ[name] = str(jobs(room, cores, peak, heavy if room == limit else 0))
             chosen.append(name)
     if threads is not None:
         environ.update(thread_env(threads, environ))
@@ -1156,8 +1162,11 @@ def self_test_threads():
     set_jobs(12 * GIB, 12, GIB, 3, env)
     if (env["NEXTEST_TEST_THREADS"], env["RAYON_NUM_THREADS"], env["GATE_BUILD_JOBS"]) != ("2", "3", "9"):
         wrong.append(f"set_jobs left the thread variables as {env}")
-    if env["CHATKORD_BUDGET_JOBS"] != "CARGO_BUILD_JOBS GATE_CHECK_JOBS":
+    if env["CHATKORD_BUDGET_JOBS"] != "CARGO_BUILD_JOBS GATE_CHECK_JOBS GATE_NATIVE_JOBS":
         wrong.append(f"set_jobs named {env['CHATKORD_BUDGET_JOBS']!r} as the jobs it chose")
+    # The C++ compiles of a dependency's build take their own, larger peak, in half the memory.
+    if env.get("GATE_NATIVE_JOBS") != str(jobs(6 * GIB, 12, 2 * GIB)) or env.get("GATE_NATIVE_JOBS") == "12":
+        wrong.append(f"set_jobs sized the native jobs at {env.get('GATE_NATIVE_JOBS')} in 12 GB")
     bare = {}
     set_jobs(12 * GIB, 12, GIB, None, bare)
     if "NEXTEST_TEST_THREADS" in bare:
