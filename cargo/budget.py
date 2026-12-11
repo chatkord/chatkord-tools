@@ -8,6 +8,9 @@ Usage: budget.py run -- CMD...   (CMD under the budget; CHATKORD_BUDGET_GB sets 
                                  heaviest crate takes, so the jobs beside it fit)
                                  (CHATKORD_RUN_GB: the most a light script takes, its whole reservation; set by a
                                  script that builds no heavy crate, so it never waits for a heavy build's room)
+                                 (its `heaviest_crate`, rustc's name for that crate: on Linux a run reserves without
+                                 it and each rustc of it waits for a raise by its GB, given back when it exits)
+       budget.py heavy -- CMD    (rustc.sh's: runs CMD, a rustc of the heaviest crate, within its run's raise)
        budget.py jobs            (GATE_BUILD_JOBS and GATE_CHECK_JOBS of a run alone on this machine)
        budget.py --self-test
 """
@@ -36,6 +39,10 @@ TREE_FILE = Path("scripts/gate/budget.toml")
 STOPPED_SHARE = 0.98
 # How often a run that does not fit yet looks at the ledger again.
 POLL_SECONDS = 2
+# The ledger's shape; one with only `held` and `waiting` is the earlier one, whose runs reserved their heaviest crate.
+LEDGER_VERSION = 2
+# Cargo's RUSTC_WRAPPER for a tree that names its heaviest crate.
+RUSTC_WRAPPER = Path(__file__).with_name("rustc.sh")
 
 
 def budget(total, override_gb):
@@ -61,16 +68,21 @@ def jobs(limit, cores, peak, heaviest=0):
     return max(1, min(cores, 1 + max(0, limit - max(heaviest, peak)) // peak))
 
 
+def tree_settings(start=None):
+    """The nearest TREE_FILE at or above `start`, read, or {} when there is none. `start` defaults to this file's
+    folder, so an app that holds the protocol as a submodule finds its own wherever the build was started."""
+    here = Path(start or Path(__file__).parent).resolve()
+    for folder in (here, *here.parents):
+        if (folder / TREE_FILE).is_file():
+            return tomllib.loads((folder / TREE_FILE).read_text(encoding="utf-8"))
+    return {}
+
+
 def heaviest(override_gb, start=None):
     """The bytes the tree's heaviest crate takes: `override_gb` (CHATKORD_HEAVIEST_GB) when given, else the
-    `heaviest_gb` of the nearest TREE_FILE at or above `start`, else one build job's. `start` defaults to this file's
-    folder, so an app that holds the protocol as a submodule finds its own wherever the build was started."""
+    `heaviest_gb` of the tree's TREE_FILE, else one build job's."""
     if override_gb is None:
-        here = Path(start or Path(__file__).parent).resolve()
-        for folder in (here, *here.parents):
-            if (folder / TREE_FILE).is_file():
-                override_gb = tomllib.loads((folder / TREE_FILE).read_text(encoding="utf-8")).get("heaviest_gb")
-                break
+        override_gb = tree_settings(start).get("heaviest_gb")
     if override_gb is None:
         return BUILD_JOB_PEAK
     try:
@@ -146,10 +158,38 @@ def open_private(path, flags):
     return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
 
 
+def empty():
+    """A ledger with no run in it."""
+    return {"version": LEDGER_VERSION, "held": [], "waiting": [], "raises": []}
+
+
+# Each list's entries' fields; a held run's `raise` is the most it may ask on top of `bytes` for its heaviest crate.
+ENTRY_FIELDS = {
+    "held": {"pid": int, "start": str, "command": str, "bytes": int, "raise": int},
+    "waiting": {"pid": int, "start": str, "command": str},
+    "raises": {"pid": int, "start": str, "command": str, "bytes": int},
+}
+
+
+def entries_valid(state, lists):
+    """Whether `state` is a dict of exactly `lists`, each a list of entries with exactly their typed fields."""
+    return isinstance(state, dict) and all(
+        isinstance(state.get(name), list)
+        and all(
+            isinstance(entry, dict)
+            and set(entry) == set(fields)
+            and all(type(entry[key]) is kind for key, kind in fields.items())
+            for entry in state[name]
+        )
+        for name, fields in lists.items()
+    )
+
+
 class Ledger:
-    """The builds on this machine: `held`, the reservations {pid, start, command, bytes} of the running ones, and
-    `waiting`, the runs {pid, start, command} in the order they asked. It is read and replaced whole, only under the
-    lock of the machine's build lock file."""
+    """The builds on this machine: `held`, the reservations {pid, start, command, bytes, raise} of the running ones,
+    `waiting`, the runs {pid, start, command} in the order they asked, and `raises`, the heaviest crates' rustcs
+    {pid, start, command, bytes} in the order they asked, the first holding its bytes. It is read and replaced whole,
+    only under the lock of the machine's build lock file."""
 
     def __init__(self, path, lock_file, alive=lambda pid, start: start_time(pid) == start):
         self.path = path
@@ -163,7 +203,7 @@ class Ledger:
             lock(guard)
             try:
                 state = self.read()
-                for name in ("held", "waiting"):
+                for name in ("held", "waiting", "raises"):
                     state[name] = [entry for entry in state[name] if self.alive(entry["pid"], entry["start"])]
                 state, result = change(state)
                 # Written aside and renamed, so a run stopped mid-write leaves the whole old ledger or the new one.
@@ -177,57 +217,69 @@ class Ledger:
         return result
 
     def read(self):
-        """The ledger's state, empty when there is no file; LedgerError when it holds anything else."""
+        """The ledger's state, empty when there is no file; LedgerError when it holds anything else. An earlier
+        ledger's runs reserved their heaviest crate whole, so each is read as holding no raise."""
         try:
             with os.fdopen(open_private(self.path, os.O_RDONLY), encoding="utf-8") as file:
                 text = file.read()
         except FileNotFoundError:
-            return {"held": [], "waiting": []}
+            return empty()
         try:
             state = json.loads(text)
-            fields = {"pid": int, "start": str, "command": str}
-            if (
-                isinstance(state, dict)
-                and set(state) == {"held", "waiting"}
-                and all(
-                    isinstance(entries, list)
-                    and all(
-                        isinstance(entry, dict)
-                        and set(entry) == set(fields) | ({"bytes"} if name == "held" else set())
-                        and all(type(entry[key]) is kind for key, kind in fields.items())
-                        and (name == "waiting" or type(entry["bytes"]) is int)
-                        for entry in entries
-                    )
-                    for name, entries in state.items()
-                )
-            ):
+            if entries_valid(state, ENTRY_FIELDS) and set(state) == set(empty()) and state["version"] == LEDGER_VERSION:
                 return state
+            earlier = {"held": {**ENTRY_FIELDS["held"]}, "waiting": ENTRY_FIELDS["waiting"]}
+            del earlier["held"]["raise"]
+            if entries_valid(state, earlier) and set(state) == set(earlier):
+                held = [{**entry, "raise": 0} for entry in state["held"]]
+                return {"version": LEDGER_VERSION, "held": held, "waiting": state["waiting"], "raises": []}
         except json.JSONDecodeError:
             pass
         raise LedgerError(f"the build ledger {self.path} holds what no build wrote; delete it while no build runs")
 
-    def admit(self, pid, start, command, limit, size, light=False):
+    def admit(self, pid, start, command, limit, size, light=False, raise_bytes=0):
         """Takes this run's place in the queue; when it is first, or `light`, and `size(free bytes)` gives the (bytes,
-        share) it takes, reserves them and returns that pair, else returns the commands it waits for."""
+        share) it takes, reserves them, with `raise_bytes` it may ask later, and returns that pair, else returns the
+        commands it waits for."""
         def change(state):
             held, waiting = state["held"], state["waiting"]
             ours = [index for index, entry in enumerate(waiting) if (entry["pid"], entry["start"]) == (pid, start)]
             if not ours:
                 waiting.append({"pid": pid, "start": start, "command": command})
                 ours = [len(waiting) - 1]
-            sized = size(limit - sum(entry["bytes"] for entry in held)) if ours[0] == 0 or light else None
+            # Admission leaves room for the largest raise any run may ask and only the first raise holds, so the
+            # first always fits; it ends with its rustc and the next takes that room: no raise waits forever.
+            asked = [entry["bytes"] for entry in state["raises"]]
+            room = max([raise_bytes, *(entry["raise"] for entry in held), *asked])
+            free = limit - sum(entry["bytes"] for entry in held) - room
+            sized = size(free) if ours[0] == 0 or light else None
             if sized is None:
                 return state, [entry["command"] for entry in held + waiting[: ours[0]]]
             waiting.pop(ours[0])
-            held.append({"pid": pid, "start": start, "command": command, "bytes": sized[0]})
+            held.append({"pid": pid, "start": start, "command": command, "bytes": sized[0], "raise": raise_bytes})
             return state, sized
 
         return self.update(change)
 
-    def release(self, pid, start):
-        """Takes this run out, whether it holds memory or waits for it."""
+    def ask_raise(self, pid, start, command, size, limit):
+        """Takes this rustc's place among the raises; returns True when it is first and its `size` fits beside what is
+        held, which then holds it, else the commands it waits for."""
         def change(state):
-            for name in ("held", "waiting"):
+            raises = state["raises"]
+            ours = [index for index, entry in enumerate(raises) if (entry["pid"], entry["start"]) == (pid, start)]
+            if not ours:
+                raises.append({"pid": pid, "start": start, "command": command, "bytes": size})
+                ours = [len(raises) - 1]
+            if ours[0] == 0 and sum(entry["bytes"] for entry in state["held"]) + size <= limit:
+                return state, True
+            return state, [entry["command"] for entry in raises[: ours[0]]] or ["the runs that hold the budget"]
+
+        return self.update(change)
+
+    def release(self, pid, start):
+        """Takes this run or rustc out, whether it holds memory or waits for it."""
+        def change(state):
+            for name in ("held", "waiting", "raises"):
                 state[name] = [entry for entry in state[name] if (entry["pid"], entry["start"]) != (pid, start)]
             return state, None
 
@@ -262,17 +314,44 @@ def unlock(file):
         msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def reserve(ledger, pid, start, command, limit, size, light=False, sleep=time.sleep):
-    """Waits until this run is first in the queue and `size` admits it beside the other builds' reservations, takes
-    them, and returns its (bytes, share); says once whom it waits for."""
+def wait_for(ask, sleep=time.sleep):
+    """Calls `ask` until it returns anything but a list of the commands it waits for, and returns that; says once
+    whom it waits for."""
     told = False
-    while isinstance(admitted := ledger.admit(pid, start, command, limit, size, light), list):
+    while isinstance(answer := ask(), list):
         if not told:
-            print(f"budget: waiting for memory held or asked for by: {'; '.join(admitted)}", file=sys.stderr,
+            print(f"budget: waiting for memory held or asked for by: {'; '.join(answer)}", file=sys.stderr,
                   flush=True)
             told = True
         sleep(POLL_SECONDS)
-    return admitted
+    return answer
+
+
+def reserve(ledger, pid, start, command, limit, size, light=False, raise_bytes=0, sleep=time.sleep):
+    """Waits until this run is first in the queue and `size` admits it beside the other builds' reservations, takes
+    them, and returns its (bytes, share)."""
+    return wait_for(lambda: ledger.admit(pid, start, command, limit, size, light, raise_bytes), sleep)
+
+
+def heavy_plan(platform, crate, heavy, cap):
+    """The (bytes a run sizes its heaviest crate at, bytes each rustc of `crate` raises it by): a Linux run of a tree
+    that names its heaviest crate reserves one job's peak for it and raises the rest while that rustc runs; any other
+    run reserves it whole and never raises."""
+    if platform != "linux" or not crate or cap is not None or heavy <= BUILD_JOB_PEAK:
+        return heavy, 0
+    return BUILD_JOB_PEAK, heavy - BUILD_JOB_PEAK
+
+
+def wrapper_env(crate, unit, raise_bytes, environ):
+    """The variables that put a run's rustcs behind RUSTC_WRAPPER, keeping a wrapper the person set; none when the run
+    never raises."""
+    if not raise_bytes:
+        return {}
+    chosen = {"RUSTC_WRAPPER": str(RUSTC_WRAPPER), "CHATKORD_HEAVIEST_CRATE": crate, "CHATKORD_BUDGET_UNIT": unit,
+              "CHATKORD_BUDGET_RAISE": str(raise_bytes), "CHATKORD_BUDGET_PYTHON": sys.executable}
+    if environ.get("RUSTC_WRAPPER"):
+        chosen["CHATKORD_RUSTC_WRAPPER"] = environ["RUSTC_WRAPPER"]
+    return chosen
 
 
 def sizer(limit, cores, heavy, cap=None):
@@ -404,6 +483,8 @@ def run(cmd):
             heavy = BUILD_JOB_PEAK
     except ValueError as error:
         raise SystemExit(f"FAIL: {error}") from None
+    crate = tree_settings().get("heaviest_crate")
+    heavy, raise_bytes = heavy_plan(sys.platform, crate, heavy, cap)
     pid = os.getpid()
     start = start_time(pid)
     if start is None:
@@ -417,8 +498,9 @@ def run(cmd):
     child = None
     try:
         need, share = reserve(ledger, pid, start, " ".join(sys.argv[1:]), total, sizer(total, cores, heavy, cap),
-                              light=cap is not None)
+                              light=cap is not None, raise_bytes=raise_bytes)
         os.environ["CHATKORD_BUDGET"] = str(need)
+        os.environ.update(wrapper_env(crate, unit, raise_bytes, os.environ))
         set_jobs(share, cores, heavy)
         if sys.platform == "win32":
             code = run_in_job(cmd, need)
@@ -444,6 +526,63 @@ def run(cmd):
             child.wait()
         ledger.release(pid, start)
     sys.exit(code)
+
+
+def set_cap(unit, limit):
+    """Sets the run's scope's memory cap to `limit` bytes; says whether it did."""
+    return subprocess.run(
+        ["systemctl", "--user", "set-property", "--runtime", f"{unit}.scope", f"MemoryMax={limit}"],
+        check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ).returncode == 0
+
+
+def die_with(parent):
+    """The forked rustc's first step: the kernel kills it when `parent`, the wrapper, dies, so a wrapper killed
+    outright, whose raise the ledger then drops, leaves no rustc using that raise."""
+    import ctypes
+
+    def arm():
+        pr_set_pdeathsig = 1
+        ctypes.CDLL(None, use_errno=True).prctl(pr_set_pdeathsig, signal.SIGKILL)
+        # The wrapper may have died before the request was made.
+        if os.getppid() != parent:
+            os._exit(137)
+
+    return arm
+
+
+def run_heavy(cmd):
+    """Runs `cmd`, a rustc of the heaviest crate, once its run's raise is held: the ledger first, then the scope's
+    cap; both go back when it ends, the cap first, so the cap never stands above what the ledger holds."""
+    base = int(os.environ["CHATKORD_BUDGET"])
+    size = int(os.environ["CHATKORD_BUDGET_RAISE"])
+    unit = os.environ["CHATKORD_BUDGET_UNIT"]
+    pid = os.getpid()
+    start = start_time(pid)
+    if start is None:
+        raise SystemExit("FAIL: this rustc cannot tell its own start time, which its raise is known by")
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, lambda number, frame: sys.exit(128 + number))
+    ledger = Ledger(ledger_path(), lock_path())
+    total = budget(total_memory(), os.environ.get("CHATKORD_BUDGET_GB"))
+    raised = False
+    try:
+        wait_for(lambda: ledger.ask_raise(pid, start, f"rustc {os.environ['CHATKORD_HEAVIEST_CRATE']}", size, total))
+        raised = set_cap(unit, base + size)
+        if not raised:
+            raise SystemExit("FAIL: the build's memory cap could not be raised for its heaviest crate")
+        # Open descriptors kept: cargo's jobserver is a pipe rustc inherits, without which it sizes its own threads.
+        code = subprocess.run(cmd, check=False, close_fds=False, preexec_fn=die_with(pid)).returncode
+    except LedgerError as error:
+        raise SystemExit(f"FAIL: {error}") from None
+    finally:
+        lowered = not raised or set_cap(unit, base)
+        if not lowered:
+            subprocess.run(["systemctl", "--user", "stop", f"{unit}.scope"], check=False)
+        ledger.release(pid, start)
+        if not lowered:
+            raise SystemExit("FAIL: the build's memory cap could not be lowered again, so the build was stopped")
+    sys.exit(128 - code if code < 0 else code)
 
 
 def inside(cmd):
@@ -626,6 +765,77 @@ def self_test():
         if compiles(cmd) != expected:
             wrong.append(f"compiles({cmd}) = {compiles(cmd)}, expected {expected}")
     wrong.extend(self_test_ledger())
+    wrong.extend(self_test_raise())
+    return wrong
+
+
+def self_test_raise():
+    """Checks the heaviest crate's raise: who raises, the wrapper's variables and words, and two runs' rustcs both
+    asking, the second given the room once the first ends while the ledger never holds past the budget."""
+    wrong = []
+    for platform, crate, cap, expected in (
+        ("linux", "ui_slint", None, (2 * GIB, 7 * GIB)),
+        ("win32", "ui_slint", None, (9 * GIB, 0)),
+        ("linux", None, None, (9 * GIB, 0)),
+        ("linux", "ui_slint", 4 * GIB, (9 * GIB, 0)),
+    ):
+        if heavy_plan(platform, crate, 9 * GIB, cap) != expected:
+            wrong.append(f"heavy_plan({platform}, {crate}, {cap}) = {heavy_plan(platform, crate, 9 * GIB, cap)}")
+    if wrapper_env("ui_slint", "u", 0, {}) != {}:
+        wrong.append("a run that never raises was given a wrapper")
+    chained = wrapper_env("ui_slint", "u", 7 * GIB, {"RUSTC_WRAPPER": "sccache"})
+    if chained.get("CHATKORD_RUSTC_WRAPPER") != "sccache" or chained.get("RUSTC_WRAPPER") != str(RUSTC_WRAPPER):
+        wrong.append(f"the wrapper does not keep the person's: {chained}")
+    if sys.platform != "win32":
+        for extra, args, expected in (
+            ({}, ["echo", "--crate-name", "other"], "--crate-name other"),
+            ({"CHATKORD_RUSTC_WRAPPER": "echo"}, ["rustc", "--crate-name", "other"], "rustc --crate-name other"),
+            ({}, ["rustc", "--crate-name", "ui_slint"],
+             f"-I {RUSTC_WRAPPER.parent}/budget.py heavy -- rustc --crate-name ui_slint"),
+        ):
+            env = {"PATH": os.environ.get("PATH", ""), "CHATKORD_HEAVIEST_CRATE": "ui_slint",
+                   "CHATKORD_BUDGET_PYTHON": "echo", **extra}
+            got = subprocess.run(["bash", str(RUSTC_WRAPPER), *args], env=env, capture_output=True, text=True,
+                                 check=False).stdout.strip()
+            if got != expected:
+                wrong.append(f"rustc.sh {args} ran {got!r}, expected {expected!r}")
+    limit = 24 * GIB
+    eight = lambda free: (8 * GIB, 8 * GIB) if free >= 4 * GIB else None
+    with tempfile.TemporaryDirectory() as folder:
+        living = {(1, "a"), (2, "b"), (3, "c"), (11, "x"), (12, "y"), (13, "z")}
+        ledger = Ledger(Path(folder) / "r.ledger", Path(folder) / "r.lock",
+                        alive=lambda pid, start: (pid, start) in living)
+        state = lambda: ledger.update(lambda state: (state, state))
+        within = lambda: sum(entry["bytes"] for entry in state()["held"] + state()["raises"][:1]) <= limit
+        admit = lambda pid, start, name, **extra: ledger.admit(pid, start, name, limit, eight, **extra)
+        ask = lambda pid, start, name: ledger.ask_raise(pid, start, name, 7 * GIB, limit)
+        steps = (
+            ("a run is admitted beside room for its raise", lambda: admit(1, "a", "A", raise_bytes=7 * GIB),
+             (8 * GIB, 8 * GIB)),
+            ("a second fits beside it and that room", lambda: admit(2, "b", "B", raise_bytes=7 * GIB),
+             (8 * GIB, 8 * GIB)),
+            ("a third would take the raise's room", lambda: admit(3, "c", "C", light=True), ["A", "B"]),
+            ("the first run's rustc is raised", lambda: ask(11, "x", "A's"), True),
+            ("the second run's rustc waits", lambda: ask(12, "y", "B's"), ["A's"]),
+            ("the first run's second rustc waits behind it", lambda: ask(13, "z", "A's again"), ["A's", "B's"]),
+        )
+        for name, step, expected in steps:
+            if step() != expected or not within():
+                wrong.append(f"raise: {name}")
+        living.discard((11, "x"))
+        if ask(12, "y", "B's") is not True or not within():
+            wrong.append("raise: a waiting raise was not given the room when the first ended")
+        ledger.release(12, "y")
+        if ask(13, "z", "A's again") is not True or not within():
+            wrong.append("raise: a run's second rustc of its heaviest crate was not raised again")
+        ledger.release(13, "z")
+        ledger.release(1, "a")
+        ledger.release(2, "b")
+        ledger.path.write_text('{"held": [{"pid": 3, "start": "c", "command": "old", "bytes": 5}], "waiting": []}',
+                               encoding="utf-8")
+        held = state()["held"]
+        if held != [{"pid": 3, "start": "c", "command": "old", "bytes": 5, "raise": 0}]:
+            wrong.append(f"raise: an earlier ledger's run was read as {held}")
     return wrong
 
 
@@ -675,7 +885,7 @@ def self_test_ledger():
             wrong.append("ledger: a reused pid was not reaped")
         ledger.release(3, "c")
         ledger.release(4, "d")
-        if state() != {"held": [], "waiting": []}:
+        if state() != empty():
             wrong.append("ledger: release left an entry")
         for text in ("", "[]", '{"held": [], "waiting": [{"pid": 1}]}', "{"):
             ledger.path.write_text(text, encoding="utf-8")
@@ -702,6 +912,8 @@ def main(args):
             run(cmd)
         case ["inside", "--", *cmd] if cmd:
             inside(cmd)
+        case ["heavy", "--", *cmd] if cmd:
+            run_heavy(cmd)
         case ["jobs"]:
             try:
                 limit = budget(total_memory(), os.environ.get("CHATKORD_BUDGET_GB"))
