@@ -26,6 +26,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -771,6 +772,37 @@ def tree_mise(start=None):
     return {}
 
 
+CACHE_UNIT = "chatkord-sccache"
+SCCACHE_PORT = 4226
+
+
+def cache_server_answers(environ):
+    """Whether a compiler cache server answers on its port (sccache's default, or SCCACHE_SERVER_PORT)."""
+    try:
+        port = int(environ.get("SCCACHE_SERVER_PORT") or SCCACHE_PORT)
+        with socket.create_connection(("127.0.0.1", port), timeout=2):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+def cache_server_command(platform, environ, answers):
+    """The command that starts the compiler cache's server in its own uncapped unit, or None when it is not needed:
+    a run's capped scope must never hold it, as it outlives the run and every later compile waits on that cap."""
+    wrapper = environ.get("RUSTC_WRAPPER", "")
+    if platform != "linux" or Path(wrapper).stem != "sccache" or answers:
+        return None
+    return ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={CACHE_UNIT}", "--", wrapper,
+            "--start-server"]
+
+
+def start_cache_server(environ):
+    """Starts the compiler cache's server outside every run's scope when this run chains it and none answers."""
+    command = cache_server_command(sys.platform, environ, cache_server_answers(environ))
+    if command is not None and shutil.which("systemd-run") is not None:
+        subprocess.run(command, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def run_direct(cmd):
     """Runs `cmd` as it is and exits with its code."""
     if sys.platform == "win32":
@@ -797,6 +829,7 @@ def run(cmd):
     if skips_cache(tree_mise(), os.environ):
         raise SystemExit("FAIL: this tree builds through its compiler cache, which only mise's environment sets: "
                          "start the build as `mise run guarded -- cargo ...`")
+    start_cache_server(os.environ)
     try:
         room, total = limits(total_memory(), os.environ.get("CHATKORD_BUDGET_GB"))
         cap = run_cap(script_cap(cmd, os.environ), total)
@@ -1148,6 +1181,7 @@ def self_test():
     wrong.extend(self_test_scope_limits())
     wrong.extend(self_test_run_raises())
     wrong.extend(self_test_stall())
+    wrong.extend(self_test_cache_server())
     return wrong
 
 
@@ -1178,6 +1212,41 @@ def self_test_run_raises():
             wrong.append("run raises: a raise the scope did not take was answered as held")
         if any(entry["held"] for entry in ledger.update(lambda state: (state, state))["raises"] if entry["pid"] == 14):
             wrong.append("run raises: a raise the scope did not take stayed held")
+    return wrong
+
+
+def self_test_cache_server():
+    """Checks who starts the compiler cache's server: a Linux run chaining sccache with no server answering, in its
+    own uncapped unit, and nobody else."""
+    wrong = []
+    sccache = {"RUSTC_WRAPPER": "/usr/bin/sccache"}
+    for name, platform, environ, answers, expected in (
+        ("none answering", "linux", sccache, False, True),
+        ("one answering", "linux", sccache, True, False),
+        ("another wrapper", "linux", {"RUSTC_WRAPPER": "/usr/bin/other"}, False, False),
+        ("no wrapper", "linux", {}, False, False),
+        ("an empty wrapper", "linux", {"RUSTC_WRAPPER": ""}, False, False),
+        ("another system", "win32", sccache, False, False),
+    ):
+        command = cache_server_command(platform, environ, answers)
+        if (command is not None) != expected:
+            wrong.append(f"cache server: {name} gave {command}")
+    command = cache_server_command("linux", sccache, False) or []
+    if "--scope" not in command or f"--unit={CACHE_UNIT}" not in command or command[-2:] != ["/usr/bin/sccache", "--start-server"]:
+        wrong.append(f"cache server: its own scope and the server's start are not in {command}")
+    if any(word.startswith("MemoryMax") or word.startswith("MemoryHigh") for word in command):
+        wrong.append(f"cache server: its unit is capped in {command}")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        if not cache_server_answers({"SCCACHE_SERVER_PORT": str(port)}):
+            wrong.append("cache server: a listening port was not taken as an answer")
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+    if cache_server_answers({"SCCACHE_SERVER_PORT": str(port)}):
+        wrong.append("cache server: a closed port was taken as an answer")
     return wrong
 
 
