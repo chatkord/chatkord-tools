@@ -16,7 +16,7 @@
 "docker/setup-buildx-action" = "f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1"
 "googleapis/release-please-action" = "668c1de704f17c706ec89857d41bc761a4835d9a # v5.0.2"
 "imjasonh/setup-crane" = "feee3b6bb0d4c68370f256a4502498c9227e5c6b # v0.7"
-"jdx/mise-action" = "138657d3802327733c2c415677eb495ff96a46ca # v5.6.0"
+"jdx/mise-action" = "ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1"
 "Swatinem/rust-cache" = "d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3"
 
 # An image as it is pulled: its reference and the digest that tag named when pinned.
@@ -27,8 +27,8 @@ trivy = "docker.io/aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b51
 
 # The mise a tree's `min_version` and a builder image's `MISE_VERSION` and `MISE_SHA256` name.
 [mise]
-version = "2026.12.6"
-sha256 = "78c52668fc94bc7e4b82a902f9a192f80296edd7a04990c4ff4da47d174ccdef"
+version = "2026.12.8"
+sha256 = "c2857f0ac537563ddd883127d8f7f8278d9cce7bf3705559eb4bf19ff7116b1d"
 
 # The SQLite the server bundles (the libsqlite3-sys its lock names; a server test holds them equal) and the client's
 # test shell is built from: its release, the year sqlite.org filed it under and the SHA3-256 of its autoconf source (`YEAR/sqlite-autoconf-NNNNNNN.tar.gz`).
