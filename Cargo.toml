@@ -1,0 +1,44 @@
+# No packages: this manifest is only the owner of the lint table below. Cargo shares no table across workspaces, so
+# each app and the protocol restate it at their roots, and `mise run gate:lints` holds the copies equal.
+[workspace]
+resolver = "3"
+
+# The lints every Chatkord workspace states (gate/lints.py).
+[workspace.lints.rust]
+missing_docs = "warn"
+unnameable_types = "warn"
+# cargo-fuzz builds every crate with `--cfg fuzzing` (the protocol's fuzz/).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+unsafe_op_in_unsafe_fn = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+undocumented_unsafe_blocks = "warn"
+allow_attributes_without_reason = "warn"
+todo = "warn"
+unimplemented = "warn"
+unreachable = "warn"
+dbg_macro = "warn"
+exit = "warn"
+mem_forget = "warn"
+large_futures = "warn"
+large_stack_arrays = "warn"
+unnecessary_safety_comment = "warn"
+string_slice = "warn"
+needless_pass_by_value = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+borrow_as_ptr = "warn"
+ptr_as_ptr = "warn"
+ptr_cast_constness = "warn"
+as_ptr_cast_mut = "warn"
+multiple_unsafe_ops_per_block = "warn"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+cast_possible_wrap = "warn"
+cast_lossless = "warn"
+allow_attributes = "warn"

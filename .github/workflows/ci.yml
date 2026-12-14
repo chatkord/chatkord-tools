@@ -1,0 +1,73 @@
+name: gate
+
+# The gate on Linux and on Windows, as `mise run gate` runs it on a maintainer's machine.
+on:
+  pull_request:
+  workflow_dispatch:
+
+# A newer push to the same pull request stops its older run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # The private terms reach only the privacy job, never a job that runs a build script; every other run of the
+  # guard says it did not read them rather than failing.
+  PRIVACY_TERMS_UNAVAILABLE: "1"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  # The privacy guard over the private terms, in a job of its own: it restores no cache and installs only gitleaks, so
+  # no code a dependency wrote runs on this runner before the secret does.
+  privacy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          install_args: aqua:gitleaks/gitleaks
+          cache: false
+      # A fork's pull request is given no secret, so its guard says it did not read the terms.
+      - name: The privacy guard, with the private terms
+        env:
+          PRIVACY_TERMS: ${{ secrets.PRIVACY_TERMS }}
+          PRIVACY_TERMS_UNAVAILABLE: ${{ github.event.pull_request.head.repo.fork && '1' || '' }}
+          MISE_AUTO_INSTALL: "false"
+        run: bash privacy/run.sh
+      # Every commit message and file name of the pull request stays in the history, whatever the tip holds.
+      - name: The privacy guard over the pull request's commits
+        if: github.event_name == 'pull_request'
+        env:
+          PRIVACY_TERMS: ${{ secrets.PRIVACY_TERMS }}
+          PRIVACY_TERMS_UNAVAILABLE: ${{ github.event.pull_request.head.repo.fork && '1' || '' }}
+          MISE_AUTO_INSTALL: "false"
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: bash privacy/run.sh --range "$BASE..$HEAD"
+
+  # The ruleset requires the gate jobs, so none is green without the guard.
+  gate:
+    needs: privacy
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+      - run: mise run gate
