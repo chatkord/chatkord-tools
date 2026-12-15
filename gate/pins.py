@@ -20,6 +20,8 @@ USES = re.compile(r"(?m)^(\s*(?:-\s*)?uses:\s*)([\w.-]+/[\w.-]+)((?:/[\w./-]+)?)
 IMAGE = re.compile(r"((?:docker\.io|ghcr\.io)/[\w./-]+:[\w.-]+)@sha256:([0-9a-f]{64})")
 MISE_ARG = re.compile(r"(?m)^(ARG MISE_VERSION=)(\S+)$|^(ARG MISE_SHA256=)(\S+)$")
 MIN_VERSION = re.compile(r'(?m)^(min_version\s*=\s*")([^"]+)(")')
+MISE_ACTION = "jdx/mise-action"
+MISE_INPUT = re.compile(r'^(\s*version:[ \t]*)(["\']?)([^"\'\s#]*)(["\']?)')
 SQLITE_VERSION = re.compile(r"^3\.\d+\.\d+$")
 SQLITE_SOURCE = re.compile(r"sqlite-autoconf-(\d+)")
 SQLITE_ASSIGN = re.compile(r"(?mi)^(\s*(?:export\s+)?sqlite_version\s*[=:]\s*[\"']?)(\d+\.\d+\.\d+)")
@@ -82,6 +84,8 @@ def scan_text(name, text, pins):
     for m in USES.finditer(text):
         repo = m[2]
         want = pins["actions"].get(repo)
+        if repo == MISE_ACTION and not m[3]:
+            found += mise_step_findings(name, text, m, pins)
         if want is None:
             add(m.start(4), m.end(), f"action {repo} is not in the registry", None)
         elif f"{m[4]}{m[5] or ''}".split("#")[0].strip() != want.split("#")[0].strip() or (m[5] or "").strip() != "#" + want.split("#")[1]:
@@ -129,6 +133,42 @@ def scan_text(name, text, pins):
     return found
 
 
+def mise_step_findings(name, text, m, pins):
+    """The `version` the mise action is given in the step its `uses:` match opens: without it the action reuses a cached mise older than a tree's `min_version`."""
+    want = f'"{pins["mise"]["version"]}"'
+    line_start = text.rfind("\n", 0, m.start(2)) + 1
+    column = text.index("uses:", line_start) - line_start
+    cursor = text.find("\n", m.end())
+    cursor = len(text) if cursor < 0 else cursor + 1
+    insert = cursor
+    with_line = None
+    while cursor < len(text):
+        end = text.find("\n", cursor)
+        end = len(text) if end < 0 else end + 1
+        line = text[cursor:end]
+        indent = len(line) - len(line.lstrip())
+        if line.strip() and (indent < column or (indent == column and line.lstrip().startswith("-"))):
+            break
+        if line.strip() and not line.lstrip().startswith("#"):
+            if indent == column and line.strip() == "with:":
+                with_line = (cursor, end)
+            elif with_line and indent > column and (v := MISE_INPUT.match(line)):
+                span = (cursor + v.start(2), cursor + v.end(4))
+                if text[span[0]:span[1]] == want:
+                    return []
+                return [Finding(name, line_of(text, cursor), f"mise action version is {v[3]}, the registry pins {pins['mise']['version']}", span[0], span[1], want)]
+            if with_line is None:
+                insert = end
+        cursor = end
+    pad = " " * column
+    line = line_of(text, m.start())
+    if with_line:
+        return [Finding(name, line, "mise action has no version", with_line[1], with_line[1], f'{pad}  version: {want}\n')]
+    if not text[insert - 1:insert] == "\n":
+        return []
+    return [Finding(name, line, "mise action has no version", insert, insert, f'{pad}with:\n{pad}  version: {want}\n')]
+
+
 def check(root, pins):
     found = registry_findings(pins)
     for name in tracked(root):
@@ -159,13 +199,20 @@ def write(root, pins):
 def self_test():
     SRC = "sqlite-auto" + "conf-"  # the registry's own check reads this file too
     AT = "@"  # a name before it would read as an address to the privacy guard
-    pins = {"actions": {"o/act": "a" * 40 + " # v1.0.0"},
+    mise_use = f"jdx/mise-action{AT}{'a' * 40} # v5"
+    MISE_RIGHT = (f"steps:\n  - uses: {mise_use}\n    with:\n      cache: false\n      version: \"2026.10.25\"\n  - run: x\n"
+                  f"  - uses: {mise_use}\n    with:\n      version: \"2026.10.25\"\n")
+    MISE_WRONG = (f"steps:\n  - uses: {mise_use}\n    with:\n      version: \"2026.9.1\"\n"
+                  f"  - uses: {mise_use}\n    with:\n      cache: false\n  - run: x\n"
+                  f"  - uses: {mise_use}\n  - run: y\n")
+    pins = {"actions": {"o/act": "a" * 40 + " # v1.0.0", "jdx/mise-action": "a" * 40 + " # v5"},
             "images": {"base": "docker.io/library/rust:1-trixie" + AT + "sha256:" + "b" * 64},
             "mise": {"version": "2026.10.25", "sha256": "c" * 64},
             "tools": {"aqua:x/y": "1.2.3", "cargo:z": "0.1.0"},
             "sqlite": {"version": "3.55.0", "year": 2026, "sha3_256": "d" * 64}}
     right = {
         ".github/workflows/a.yml": f"steps:\n  - uses: o/act{AT}{'a' * 40} # v1.0.0\n  - uses: o/act/sub{AT}{'a' * 40} # v1.0.0\n",
+        ".github/workflows/m.yml": MISE_RIGHT,
         "Containerfile": f"FROM docker.io/library/rust:1-trixie{AT}sha256:{'b' * 64} AS base\nARG MISE_VERSION=2026.10.25\nARG MISE_SHA256={'c' * 64}\n",
         "mise.toml": 'min_version = "2026.10.25"\n[tools]\n"aqua:x/y" = "1.2.3"\n"cargo:z" = { version = "0.1.0", os = ["linux"] }\n',
         "scripts/s.sh": f"IMAGE=docker.io/library/rust:1-trixie{AT}sha256:{'b' * 64}\n",
@@ -173,6 +220,7 @@ def self_test():
     }
     wrong_files = {
         ".github/workflows/a.yml": f"steps:\n  - uses: o/act{AT}{'d' * 40} # v0.9\n  - uses: o/other{AT}{'d' * 40} # v1\n",
+        ".github/workflows/m.yml": MISE_WRONG,
         "Containerfile": f"FROM docker.io/library/rust:1-trixie{AT}sha256:{'e' * 64} AS base\nARG MISE_VERSION=2026.9.1\nARG MISE_SHA256={'f' * 64}\n",
         "mise.toml": 'min_version = "2026.9.1"\n[tools]\n"aqua:x/y" = "1.2.0"\n"cargo:z" = { version = "0.0.9", os = ["linux"] }\n"cargo:w" = "1"\n',
         "scripts/s.sh": f"IMAGE=docker.io/library/debian:12{AT}sha256:{'e' * 64}\nIMAGE2=docker.io/library/rust:1-trixie{AT}sha256:{'e' * 64}\n",
@@ -205,10 +253,15 @@ def self_test():
         cases["a tool on another version, and one the registry lacks, are named"] = "aqua:x/y is 1.2.0" in said and "cargo:z is 0.0.9" in said and "cargo:w is not in the registry" in said
         cases["a sqlite version, source name and checksum on another release are named"] = (
             "q.sh:1: sqlite version is not" in said and "q.sh:2: sqlite source is not" in said and "q.sh:3: sqlite checksum is not" in said)
+        mise_said = [str(f) for f in found if f.path.endswith("m.yml")]
+        cases["a mise action on another version, with no version and with no with are named"] = (
+            len(mise_said) == 3 and "m.yml:4: mise action version is 2026.9.1" in mise_said[0]
+            and "m.yml:5: mise action has no version" in mise_said[1] and "m.yml:9: mise action has no version" in mise_said[2])
         left = write(root, pins)
         after = check(root, pins)
         cases["write makes the consumers say what the registry says, and leaves what it lacks"] = (
             {f.what for f in after} == {f.what for f in left} and len(left) == 3 and (root / "scripts/q.sh").read_text(encoding="utf-8") == right["scripts/q.sh"] and all("not in the registry" in f.what for f in after))
+        cases["write sets the mise action's version, inserting its line and its with"] = (root / ".github/workflows/m.yml").read_text(encoding="utf-8").count('version: "2026.10.25"') == 3
         cases["a rewritten action line keeps its release comment"] = f"o/act{AT}{'a' * 40} # v1.0.0\n" in (root / ".github/workflows/a.yml").read_text(encoding="utf-8")
     cases["a registry sqlite table that is no version or checksum is named"] = (
         [f.what for f in registry_findings({"sqlite": {"version": "3.5", "year": "x", "sha3_256": "xyz"}})]
